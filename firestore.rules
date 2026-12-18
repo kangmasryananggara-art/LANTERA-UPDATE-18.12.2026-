@@ -1,0 +1,855 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Primitive Helpers ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidInviteId(id) {
+      return id is string && id.size() == 64 && id.matches('^[a-f0-9]{64}$');
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    // Primary admin locked strictly to verified official Kelurahan Mekarsari Gmail
+    function isPrimaryAdmin() {
+      return isSignedIn() &&
+        request.auth.token.email_verified == true &&
+        request.auth.token.email is string &&
+        request.auth.token.email.lower() == 'kelurahan.mekarsari2007@gmail.com';
+    }
+
+    // Delegated admin granted explicitly by primary admin via /admins/{uid}
+    function isDelegatedAdmin() {
+      return isSignedIn() &&
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid));
+    }
+
+    function isAdmin() {
+      return isPrimaryAdmin() || isDelegatedAdmin();
+    }
+
+    // Front Office granted explicitly by primary admin via /frontOffices/{uid}
+    function isFrontOffice() {
+      return isSignedIn() &&
+        exists(/databases/$(database)/documents/frontOffices/$(request.auth.uid));
+    }
+
+    // Supervisor (direct manager of Front Office) granted explicitly by primary admin via /supervisors/{uid}
+    function isSupervisor() {
+      return isSignedIn() &&
+        exists(/databases/$(database)/documents/supervisors/$(request.auth.uid));
+    }
+
+    function isFrontOfficeSubmission(sub) {
+      return 'createdByRole' in sub && sub.createdByRole == 'front_office';
+    }
+
+    function canFrontOfficeProcessSubmission(sub) {
+      return isFrontOffice() &&
+        !isFrontOfficeSubmission(sub) &&
+        'rtVerified' in sub && sub.rtVerified == true &&
+        'rwVerified' in sub && sub.rwVerified == true;
+    }
+
+    function canFrontOfficeReadSubmission(sub) {
+      return isFrontOffice() && (
+        (!isFrontOfficeSubmission(sub) && 'rtVerified' in sub && sub.rtVerified == true && 'rwVerified' in sub && sub.rwVerified == true) ||
+        (isFrontOfficeSubmission(sub) && sub.userId == request.auth.uid)
+      );
+    }
+
+    function canSupervisorReadSubmission(sub) {
+      return isSupervisor() && isFrontOfficeSubmission(sub);
+    }
+
+    // Authoritative RT/RW territory authorization bound to Firebase Auth UID
+    function hasStaffRole() {
+      return isSignedIn() &&
+        exists(/databases/$(database)/documents/staffRoles/$(request.auth.uid));
+    }
+
+    function staffRoleData() {
+      return get(/databases/$(database)/documents/staffRoles/$(request.auth.uid)).data;
+    }
+
+    function isActiveRt() {
+      return hasStaffRole() &&
+        staffRoleData().active == true &&
+        staffRoleData().role == 'rt';
+    }
+
+    function isActiveRw() {
+      return hasStaffRole() &&
+        staffRoleData().active == true &&
+        staffRoleData().role == 'rw';
+    }
+
+    function canStaffReadSubmission(sub) {
+      return !isFrontOfficeSubmission(sub) && (
+        (isActiveRt() && sub.rw == staffRoleData().rw && sub.rt == staffRoleData().rt) ||
+        (isActiveRw() && sub.rw == staffRoleData().rw && 'rtVerified' in sub && sub.rtVerified == true)
+      );
+    }
+
+    function canStaffOrFrontOfficeReadSubmission(sub) {
+      return canStaffReadSubmission(sub) ||
+        canFrontOfficeReadSubmission(sub) ||
+        canSupervisorReadSubmission(sub);
+    }
+
+    function isOptString(data, field, maxLen) {
+      return !(field in data) || (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function isOptBool(data, field) {
+      return !(field in data) || data[field] is bool;
+    }
+
+    function isValidTimestamp(ts) {
+      return ts is timestamp && ts <= request.time;
+    }
+
+    function isOptTimestamp(data, field) {
+      return !(field in data) || isValidTimestamp(data[field]);
+    }
+
+    function isValidServiceCode(code) {
+      return code in ['F.07', 'F.09', 'F.11', 'F.13', 'F.19', 'F.20', 'F.22', 'F.23', 'F.24', 'F.27', 'F.28', 'F.38'];
+    }
+
+    function isValidStatus(status) {
+      return status in ['MENUNGGU_RT', 'MENUNGGU_RW', 'MENUNGGU_SUPERVISOR', 'MENUNGGU', 'DIPROSES', 'DISETUJUI', 'SELESAI', 'DITOLAK'];
+    }
+
+    function isValidSlotId(slot) {
+      return slot in [
+        'ktp', 'ktp_alm', 'ktp_pimpinan', 'kk', 'bukti_desil',
+        'sk_pendirian', 'akta_cerai', 'kia', 'bukti_penghasilan',
+        'kegiatan_usaha', 'pengantar_rtrw', 'surat_rs', 'pendukung_1', 'pendukung_2'
+      ];
+    }
+
+    // --- Validation Blueprints ---
+    function isValidUserProfile(data) {
+      return data.keys().hasAll(['userId', 'email', 'displayName', 'role', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'userId', 'email', 'displayName', 'phone', 'role',
+          'nik', 'birthPlace', 'birthDate', 'gender', 'religion',
+          'maritalStatus', 'occupation', 'lingkungan', 'rw', 'rt',
+          'addressDetail', 'createdAt', 'updatedAt'
+        ]) &&
+        data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 150 &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120 &&
+        data.role in ['warga', 'rt', 'rw', 'front_office', 'supervisor', 'admin'] &&
+        isOptString(data, 'phone', 30) &&
+        isOptString(data, 'nik', 20) &&
+        isOptString(data, 'birthPlace', 80) &&
+        isOptString(data, 'birthDate', 30) &&
+        isOptString(data, 'gender', 20) &&
+        isOptString(data, 'religion', 30) &&
+        isOptString(data, 'maritalStatus', 30) &&
+        isOptString(data, 'occupation', 80) &&
+        isOptString(data, 'lingkungan', 40) &&
+        isOptString(data, 'rw', 10) &&
+        isOptString(data, 'rt', 10) &&
+        isOptString(data, 'addressDetail', 200) &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidAdminGrant(data) {
+      return data.keys().hasAll(['userId', 'email', 'displayName', 'addedBy', 'createdAt']) &&
+        data.keys().hasOnly(['userId', 'email', 'displayName', 'addedBy', 'createdAt']) &&
+        data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 150 &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120 &&
+        data.addedBy is string && data.addedBy.size() >= 1 && data.addedBy.size() <= 128 &&
+        isValidTimestamp(data.createdAt);
+    }
+
+    function isValidOfficialRecord(data) {
+      return data.keys().hasAll(['kodeWilayah', 'role', 'rw', 'rt', 'name', 'jabatan', 'active', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'kodeWilayah', 'role', 'rw', 'rt', 'lingkungan',
+          'name', 'phone', 'jabatan', 'nik', 'credentialUsername',
+          'inviteId', 'active', 'updatedAt'
+        ]) &&
+        data.kodeWilayah is string && isValidId(data.kodeWilayah) && data.kodeWilayah.size() <= 30 &&
+        data.role in ['rt', 'rw'] &&
+        data.rw is string && data.rw.size() >= 1 && data.rw.size() <= 10 &&
+        data.rt is string && data.rt.size() <= 10 &&
+        (data.role == 'rw' || data.rt.size() >= 1) &&
+        isOptString(data, 'lingkungan', 40) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
+        isOptString(data, 'phone', 30) &&
+        data.jabatan is string && data.jabatan.size() >= 2 && data.jabatan.size() <= 60 &&
+        isOptString(data, 'nik', 20) &&
+        isOptString(data, 'credentialUsername', 60) &&
+        (!('inviteId' in data) || data.inviteId == '' || isValidInviteId(data.inviteId)) &&
+        data.active is bool &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidOfficialInvite(data) {
+      return data.keys().hasAll(['role', 'kodeWilayah', 'rw', 'rt', 'name', 'jabatan', 'claimed', 'createdBy', 'createdAt']) &&
+        data.keys().hasOnly([
+          'role', 'kodeWilayah', 'lingkungan', 'rw', 'rt',
+          'name', 'jabatan', 'claimed', 'claimedBy', 'claimedAt',
+          'createdBy', 'createdAt'
+        ]) &&
+        data.role in ['rt', 'rw'] &&
+        data.kodeWilayah is string && isValidId(data.kodeWilayah) && data.kodeWilayah.size() <= 30 &&
+        isOptString(data, 'lingkungan', 40) &&
+        data.rw is string && data.rw.size() >= 1 && data.rw.size() <= 10 &&
+        data.rt is string && data.rt.size() <= 10 &&
+        (data.role == 'rw' || data.rt.size() >= 1) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
+        data.jabatan is string && data.jabatan.size() >= 2 && data.jabatan.size() <= 60 &&
+        data.claimed is bool &&
+        isOptString(data, 'claimedBy', 128) &&
+        isOptTimestamp(data, 'claimedAt') &&
+        data.createdBy is string && data.createdBy.size() >= 1 && data.createdBy.size() <= 128 &&
+        isValidTimestamp(data.createdAt);
+    }
+
+    function isValidStaffRole(data) {
+      return data.keys().hasAll(['userId', 'email', 'role', 'kodeWilayah', 'rw', 'rt', 'name', 'jabatan', 'active', 'assignedBy', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'userId', 'email', 'role', 'kodeWilayah', 'lingkungan',
+          'rw', 'rt', 'name', 'jabatan', 'active', 'assignedBy',
+          'inviteId', 'username', 'firstLoginAt', 'lastLoginAt', 'loginCount',
+          'updatedAt'
+        ]) &&
+        data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 150 &&
+        data.role in ['rt', 'rw'] &&
+        data.kodeWilayah is string && isValidId(data.kodeWilayah) && data.kodeWilayah.size() <= 30 &&
+        isOptString(data, 'lingkungan', 40) &&
+        data.rw is string && data.rw.size() >= 1 && data.rw.size() <= 10 &&
+        data.rt is string && data.rt.size() <= 10 &&
+        (data.role == 'rw' || data.rt.size() >= 1) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
+        data.jabatan is string && data.jabatan.size() >= 2 && data.jabatan.size() <= 60 &&
+        data.active is bool &&
+        data.assignedBy is string && data.assignedBy.size() >= 1 && data.assignedBy.size() <= 128 &&
+        (!('inviteId' in data) || data.inviteId == '' || isValidInviteId(data.inviteId)) &&
+        isOptString(data, 'username', 60) &&
+        isOptTimestamp(data, 'firstLoginAt') &&
+        isOptTimestamp(data, 'lastLoginAt') &&
+        (!('loginCount' in data) || (data.loginCount is int && data.loginCount >= 0 && data.loginCount <= 1000000)) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidSelfClaimInvite(inviteId, data) {
+      let invPath = /databases/$(database)/documents/officialInvites/$(inviteId);
+      return exists(invPath) &&
+        existsAfter(invPath) &&
+        get(invPath).data.claimed == false &&
+        getAfter(invPath).data.claimed == true &&
+        'claimedBy' in getAfter(invPath).data &&
+        getAfter(invPath).data.claimedBy == request.auth.uid &&
+        data.role == get(invPath).data.role &&
+        data.kodeWilayah == get(invPath).data.kodeWilayah &&
+        data.rw == get(invPath).data.rw &&
+        data.rt == get(invPath).data.rt &&
+        data.name == get(invPath).data.name &&
+        data.jabatan == get(invPath).data.jabatan;
+    }
+
+    function isValidSelfClaim(userId, data) {
+      return isOwner(userId) &&
+        !isAdmin() &&
+        !isFrontOffice() &&
+        !isSupervisor() &&
+        data.userId == request.auth.uid &&
+        data.active == true &&
+        data.assignedBy == request.auth.uid &&
+        'inviteId' in data &&
+        isValidInviteId(data.inviteId) &&
+        (!('loginCount' in data) || data.loginCount == 1) &&
+        isValidSelfClaimInvite(data.inviteId, data);
+    }
+
+    function isValidOfficeSettings(data) {
+      return data.keys().hasAll([
+          'officeName', 'officeAddress', 'officePhone', 'officeEmail',
+          'signerTitleLine1', 'signerTitleLine2', 'signerName', 'signerNip',
+          'letterCounter', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'officeName', 'officeAddress', 'officePhone', 'officeEmail',
+          'officeWebsite', 'serviceHours', 'signerTitleLine1', 'signerTitleLine2',
+          'signerSubTitle', 'signerName', 'signerNip', 'letterCounter', 'updatedAt'
+        ]) &&
+        data.officeName is string && data.officeName.size() >= 2 && data.officeName.size() <= 120 &&
+        data.officeAddress is string && data.officeAddress.size() >= 2 && data.officeAddress.size() <= 240 &&
+        data.officePhone is string && data.officePhone.size() >= 3 && data.officePhone.size() <= 40 &&
+        data.officeEmail is string && data.officeEmail.size() >= 3 && data.officeEmail.size() <= 150 &&
+        isOptString(data, 'officeWebsite', 150) &&
+        isOptString(data, 'serviceHours', 200) &&
+        data.signerTitleLine1 is string && data.signerTitleLine1.size() <= 100 &&
+        data.signerTitleLine2 is string && data.signerTitleLine2.size() <= 100 &&
+        isOptString(data, 'signerSubTitle', 100) &&
+        data.signerName is string && data.signerName.size() <= 120 &&
+        data.signerNip is string && data.signerNip.size() <= 60 &&
+        data.letterCounter is int && data.letterCounter >= 0 && data.letterCounter <= 1000000 &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidSubmission(data) {
+      return data.keys().hasAll([
+          'userId', 'trackingCode', 'serviceCode', 'serviceName', 'status',
+          'applicantName', 'applicantEmail', 'applicantWhatsapp', 'nik',
+          'lingkungan', 'rw', 'rt', 'purpose', 'formData', 'attachmentSlots',
+          'statusHistory', 'statementAccepted', 'printCount', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'userId', 'trackingCode', 'serviceCode', 'serviceName', 'domicileSubtype',
+          'status', 'applicantName', 'applicantEmail', 'applicantWhatsapp', 'nik',
+          'lingkungan', 'rw', 'rt', 'purpose', 'formData', 'attachmentSlots',
+          'statusHistory', 'letterNumber', 'adminNote', 'statementAccepted',
+          'printCount', 'lastPrintedAt',
+          'rtVerified', 'rtVerifiedBy', 'rtVerifiedAt', 'rtNote', 'rtStatementAccepted',
+          'rwVerified', 'rwVerifiedBy', 'rwVerifiedAt', 'rwNote', 'rwStatementAccepted',
+          'bypassedByAdmin', 'bypassReason', 'bypassedBy', 'bypassedAt',
+          'createdByRole', 'createdByName',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
+        data.trackingCode is string && data.trackingCode.size() >= 4 && data.trackingCode.size() <= 40 &&
+        data.serviceCode is string && isValidServiceCode(data.serviceCode) &&
+        data.serviceName is string && data.serviceName.size() >= 3 && data.serviceName.size() <= 140 &&
+        isOptString(data, 'domicileSubtype', 30) &&
+        data.status is string && isValidStatus(data.status) &&
+        data.applicantName is string && data.applicantName.size() >= 2 && data.applicantName.size() <= 120 &&
+        data.applicantEmail is string && data.applicantEmail.size() >= 3 && data.applicantEmail.size() <= 150 &&
+        data.applicantWhatsapp is string && data.applicantWhatsapp.size() >= 6 && data.applicantWhatsapp.size() <= 30 &&
+        data.nik is string && data.nik.size() <= 20 &&
+        data.lingkungan is string && data.lingkungan.size() <= 40 &&
+        data.rw is string && data.rw.size() <= 10 &&
+        data.rt is string && data.rt.size() <= 10 &&
+        data.purpose is string && data.purpose.size() <= 300 &&
+        data.formData is map && data.formData.size() <= 50 &&
+        data.attachmentSlots is list && data.attachmentSlots.size() <= 8 &&
+        (data.attachmentSlots.size() == 0 || data.attachmentSlots[0] is string) &&
+        data.statusHistory is list && data.statusHistory.size() >= 1 && data.statusHistory.size() <= 40 &&
+        data.statusHistory[0] is map &&
+        isOptString(data, 'letterNumber', 80) &&
+        isOptString(data, 'adminNote', 500) &&
+        data.statementAccepted is bool &&
+        data.printCount is int && data.printCount >= 0 && data.printCount <= 10000 &&
+        isOptTimestamp(data, 'lastPrintedAt') &&
+        isOptBool(data, 'rtVerified') &&
+        isOptString(data, 'rtVerifiedBy', 120) &&
+        isOptTimestamp(data, 'rtVerifiedAt') &&
+        isOptString(data, 'rtNote', 400) &&
+        isOptBool(data, 'rtStatementAccepted') &&
+        isOptBool(data, 'rwVerified') &&
+        isOptString(data, 'rwVerifiedBy', 120) &&
+        isOptTimestamp(data, 'rwVerifiedAt') &&
+        isOptString(data, 'rwNote', 400) &&
+        isOptBool(data, 'rwStatementAccepted') &&
+        isOptBool(data, 'bypassedByAdmin') &&
+        isOptString(data, 'bypassReason', 400) &&
+        isOptString(data, 'bypassedBy', 120) &&
+        isOptTimestamp(data, 'bypassedAt') &&
+        (!('createdByRole' in data) || data.createdByRole in ['warga', 'front_office']) &&
+        isOptString(data, 'createdByName', 120) &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidAttachment(data) {
+      return data.keys().hasAll(['userId', 'slotId', 'label', 'mimeType', 'base64Data', 'createdAt']) &&
+        data.keys().hasOnly(['userId', 'slotId', 'label', 'mimeType', 'base64Data', 'createdAt']) &&
+        data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
+        data.slotId is string && isValidSlotId(data.slotId) &&
+        data.label is string && data.label.size() >= 1 && data.label.size() <= 100 &&
+        data.mimeType is string && data.mimeType.size() >= 3 && data.mimeType.size() <= 50 &&
+        data.base64Data is string && data.base64Data.size() >= 16 && data.base64Data.size() <= 480000 &&
+        isValidTimestamp(data.createdAt);
+    }
+
+    function isValidCitizen(data) {
+      return data.keys().hasAll([
+          'nik', 'fullName', 'gender', 'religion', 'maritalStatus',
+          'lingkungan', 'rw', 'rt', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'nik', 'kkNumber', 'fullName', 'birthPlace', 'birthDate',
+          'gender', 'religion', 'maritalStatus', 'occupation', 'phone',
+          'lingkungan', 'rw', 'rt', 'addressDetail', 'notes',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.nik is string && data.nik.size() >= 8 && data.nik.size() <= 20 &&
+        isOptString(data, 'kkNumber', 20) &&
+        data.fullName is string && data.fullName.size() >= 2 && data.fullName.size() <= 120 &&
+        isOptString(data, 'birthPlace', 80) &&
+        isOptString(data, 'birthDate', 30) &&
+        data.gender is string && data.gender.size() >= 1 && data.gender.size() <= 20 &&
+        data.religion is string && data.religion.size() >= 1 && data.religion.size() <= 30 &&
+        data.maritalStatus is string && data.maritalStatus.size() >= 1 && data.maritalStatus.size() <= 30 &&
+        isOptString(data, 'occupation', 80) &&
+        isOptString(data, 'phone', 30) &&
+        data.lingkungan is string && data.lingkungan.size() >= 1 && data.lingkungan.size() <= 40 &&
+        data.rw is string && data.rw.size() >= 1 && data.rw.size() <= 10 &&
+        data.rt is string && data.rt.size() >= 1 && data.rt.size() <= 10 &&
+        isOptString(data, 'addressDetail', 200) &&
+        isOptString(data, 'notes', 400) &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    // --- Collection Rules ---
+
+    // 1. User Profiles (PII isolated to owner or admin; no self-role-escalation)
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+      allow create: if isSignedIn() && isValidId(userId) &&
+        isValidUserProfile(incoming()) &&
+        isOwner(userId) &&
+        incoming().userId == request.auth.uid &&
+        (incoming().role == 'warga' || (incoming().role == 'admin' && isPrimaryAdmin()));
+      allow update: if isSignedIn() && isValidId(userId) &&
+        isValidUserProfile(incoming()) &&
+        incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt && (
+          // Action: Owner updates own biodata (cannot alter role or email)
+          (isOwner(userId) &&
+            incoming().role == existing().role &&
+            incoming().email == existing().email &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'displayName', 'phone', 'nik', 'birthPlace', 'birthDate',
+              'gender', 'religion', 'maritalStatus', 'occupation',
+              'lingkungan', 'rw', 'rt', 'addressDetail', 'updatedAt'
+            ])) ||
+          // Action: Primary admin updates any user role
+          (isPrimaryAdmin() &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['role', 'updatedAt'])) ||
+          // Action: Admin updates non-admin RT/RW/warga display label
+          (isAdmin() &&
+            existing().role != 'admin' &&
+            existing().role != 'front_office' &&
+            existing().role != 'supervisor' &&
+            incoming().role in ['warga', 'rt', 'rw'] &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['role', 'updatedAt']))
+        );
+      allow delete: if isSignedIn() && isValidId(userId) && isPrimaryAdmin();
+    }
+
+    // 2. Delegated Admin Grants (exclusively managed by primary admin)
+    match /admins/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && (isOwner(userId) || isPrimaryAdmin());
+      allow list: if isSignedIn() && isPrimaryAdmin();
+      allow create: if isSignedIn() && isValidId(userId) &&
+        isValidAdminGrant(incoming()) &&
+        incoming().userId == userId &&
+        incoming().addedBy == request.auth.uid &&
+        isPrimaryAdmin();
+      allow update: if isSignedIn() && isValidId(userId) &&
+        isValidAdminGrant(incoming()) &&
+        incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt &&
+        isPrimaryAdmin() &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email']);
+      allow delete: if isSignedIn() && isValidId(userId) && isPrimaryAdmin();
+    }
+
+    // 2b. Front Office Grants (limited verification & print role, managed solely by primary admin)
+    match /frontOffices/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isSignedIn() && isAdmin();
+      allow create: if isSignedIn() && isValidId(userId) &&
+        isValidAdminGrant(incoming()) &&
+        incoming().userId == userId &&
+        incoming().addedBy == request.auth.uid &&
+        isPrimaryAdmin();
+      allow update: if isSignedIn() && isValidId(userId) &&
+        isValidAdminGrant(incoming()) &&
+        incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt &&
+        isPrimaryAdmin() &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email']);
+      allow delete: if isSignedIn() && isValidId(userId) && isPrimaryAdmin();
+    }
+
+    // 2c. Supervisor Grants (direct manager of Front Office, managed solely by primary admin)
+    match /supervisors/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isSignedIn() && isAdmin();
+      allow create: if isSignedIn() && isValidId(userId) &&
+        isValidAdminGrant(incoming()) &&
+        incoming().userId == userId &&
+        incoming().addedBy == request.auth.uid &&
+        isPrimaryAdmin();
+      allow update: if isSignedIn() && isValidId(userId) &&
+        isValidAdminGrant(incoming()) &&
+        incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt &&
+        isPrimaryAdmin() &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email']);
+      allow delete: if isSignedIn() && isValidId(userId) && isPrimaryAdmin();
+    }
+
+    // 3. RT/RW Official Directory (Admin-only; contains NIK and phone numbers)
+    match /officials/{kodeWilayah} {
+      allow get: if isSignedIn() && isValidId(kodeWilayah) && isAdmin();
+      allow list: if isSignedIn() && isAdmin();
+      allow create: if isSignedIn() && isValidId(kodeWilayah) &&
+        isValidOfficialRecord(incoming()) &&
+        incoming().kodeWilayah == kodeWilayah &&
+        isAdmin();
+      allow update: if isSignedIn() && isValidId(kodeWilayah) &&
+        isValidOfficialRecord(incoming()) &&
+        incoming().kodeWilayah == existing().kodeWilayah &&
+        incoming().role == existing().role &&
+        incoming().rw == existing().rw &&
+        incoming().rt == existing().rt &&
+        isAdmin();
+      allow delete: if isSignedIn() && isValidId(kodeWilayah) && isAdmin();
+    }
+
+    // 4. Single-use RT/RW Activation Invites (SHA-256 keyed, non-listable, zero PII)
+    match /officialInvites/{inviteId} {
+      allow list: if isSignedIn() && isAdmin();
+      allow get: if isSignedIn() && isValidInviteId(inviteId) && (
+        isAdmin() ||
+        (!isFrontOffice() && !isSupervisor() && resource != null && (
+          existing().claimed == false ||
+          ('claimedBy' in existing() && existing().claimedBy == request.auth.uid)
+        ))
+      );
+      allow create: if isSignedIn() && isValidInviteId(inviteId) &&
+        isValidOfficialInvite(incoming()) &&
+        incoming().claimed == false &&
+        incoming().createdBy == request.auth.uid &&
+        isAdmin();
+      allow update: if isSignedIn() && isValidInviteId(inviteId) &&
+        isValidOfficialInvite(incoming()) && (
+          isAdmin() ||
+          (!isAdmin() && !isFrontOffice() && !isSupervisor() &&
+            incoming().createdAt == existing().createdAt &&
+            incoming().createdBy == existing().createdBy &&
+            existing().claimed == false &&
+            incoming().claimed == true &&
+            incoming().claimedBy == request.auth.uid &&
+            'claimedAt' in incoming() &&
+            isValidTimestamp(incoming().claimedAt) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['claimed', 'claimedBy', 'claimedAt']) &&
+            existsAfter(/databases/$(database)/documents/staffRoles/$(request.auth.uid)) &&
+            'inviteId' in getAfter(/databases/$(database)/documents/staffRoles/$(request.auth.uid)).data &&
+            getAfter(/databases/$(database)/documents/staffRoles/$(request.auth.uid)).data.inviteId == inviteId)
+        );
+      allow delete: if isSignedIn() && isValidInviteId(inviteId) && isAdmin();
+    }
+
+    // 5. Authoritative RT/RW Staff Roles (assigned by Admin or claimed atomically via invite)
+    match /staffRoles/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isSignedIn() && isAdmin();
+      allow create: if isSignedIn() && isValidId(userId) &&
+        isValidStaffRole(incoming()) &&
+        incoming().userId == userId && (
+          (isAdmin() && incoming().assignedBy == request.auth.uid) ||
+          isValidSelfClaim(userId, incoming())
+        );
+      allow update: if isSignedIn() && isValidId(userId) &&
+        isValidStaffRole(incoming()) &&
+        incoming().userId == existing().userId && (
+          isAdmin() ||
+          isValidSelfClaim(userId, incoming()) ||
+          // Action: Active staff owner records own login timestamp & strictly increments loginCount by 1
+          (isOwner(userId) &&
+            existing().active == true &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['firstLoginAt', 'lastLoginAt', 'loginCount', 'updatedAt']) &&
+            (!('firstLoginAt' in existing()) || ('firstLoginAt' in incoming() && incoming().firstLoginAt == existing().firstLoginAt)) &&
+            'lastLoginAt' in incoming() &&
+            isValidTimestamp(incoming().lastLoginAt) &&
+            'loginCount' in incoming() &&
+            incoming().loginCount is int &&
+            incoming().loginCount == (('loginCount' in existing() ? existing().loginCount : 0) + 1))
+        );
+      allow delete: if isSignedIn() && isValidId(userId) && isAdmin();
+    }
+
+    // 6. Office Settings (non-PII metadata readable by signed-in users, editable by admins)
+    match /settings/{settingId} {
+      allow get: if isSignedIn() && settingId == 'office';
+      allow list: if isSignedIn() && isAdmin();
+      allow create: if isSignedIn() && settingId == 'office' &&
+        isValidOfficeSettings(incoming()) &&
+        isAdmin();
+      allow update: if isSignedIn() && settingId == 'office' &&
+        isValidOfficeSettings(incoming()) &&
+        isAdmin() &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'officeName', 'officeAddress', 'officePhone', 'officeEmail',
+          'officeWebsite', 'serviceHours', 'signerTitleLine1', 'signerTitleLine2',
+          'signerSubTitle', 'signerName', 'signerNip', 'letterCounter', 'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+
+    // 7. Letter Submissions (Warga own -> RT verifies -> RW verifies -> Admin processes or bypasses)
+    match /submissions/{submissionId} {
+      allow get: if isSignedIn() && isValidId(submissionId) && (
+        existing().userId == request.auth.uid ||
+        isAdmin() ||
+        canFrontOfficeReadSubmission(existing()) ||
+        canSupervisorReadSubmission(existing()) ||
+        canStaffReadSubmission(existing())
+      );
+      allow list: if isSignedIn() && (
+        resource.data.userId == request.auth.uid ||
+        isAdmin() ||
+        (isFrontOffice() && resource.data.rtVerified == true && resource.data.rwVerified == true) ||
+        (isSupervisor() && resource.data.createdByRole == 'front_office') ||
+        (isActiveRt() && resource.data.rw == staffRoleData().rw && resource.data.rt == staffRoleData().rt) ||
+        (isActiveRw() && resource.data.rw == staffRoleData().rw && resource.data.rtVerified == true)
+      );
+      allow create: if isSignedIn() && isValidId(submissionId) &&
+        isValidSubmission(incoming()) &&
+        incoming().userId == request.auth.uid &&
+        incoming().printCount == 0 &&
+        incoming().statementAccepted == true &&
+        incoming().rtVerified == false &&
+        incoming().rwVerified == false &&
+        incoming().rtStatementAccepted == false &&
+        incoming().rwStatementAccepted == false &&
+        incoming().bypassedByAdmin == false &&
+        !('letterNumber' in incoming()) &&
+        !('adminNote' in incoming()) &&
+        !('lastPrintedAt' in incoming()) &&
+        !('rtVerifiedAt' in incoming()) &&
+        !('rwVerifiedAt' in incoming()) &&
+        !('bypassedAt' in incoming()) && (
+          // Front Office submits on behalf of citizen -> requires Supervisor approval
+          (isFrontOffice() &&
+            incoming().status == 'MENUNGGU_SUPERVISOR' &&
+            'createdByRole' in incoming() && incoming().createdByRole == 'front_office') ||
+          // Citizen (or admin) submits -> starts with Ketua RT verification
+          (!isFrontOffice() && !isSupervisor() &&
+            incoming().status == 'MENUNGGU_RT' &&
+            (!('createdByRole' in incoming()) || incoming().createdByRole == 'warga') &&
+            !('createdByName' in incoming()))
+        );
+      // Action A: Ketua RT verifies or rejects submission strictly in their own RT/RW
+      allow update: if isSignedIn() && isValidId(submissionId) &&
+        isActiveRt() &&
+        existing().status == 'MENUNGGU_RT' &&
+        existing().rw == staffRoleData().rw &&
+        existing().rt == staffRoleData().rt &&
+        incoming().userId == existing().userId &&
+        incoming().trackingCode == existing().trackingCode &&
+        incoming().serviceCode == existing().serviceCode &&
+        incoming().createdAt == existing().createdAt &&
+        isValidTimestamp(incoming().updatedAt) &&
+        incoming().statusHistory is list && incoming().statusHistory.size() >= 1 && incoming().statusHistory.size() <= 40 &&
+        isOptString(incoming(), 'rtVerifiedBy', 120) &&
+        isOptTimestamp(incoming(), 'rtVerifiedAt') &&
+        isOptString(incoming(), 'rtNote', 400) &&
+        isOptBool(incoming(), 'rtStatementAccepted') &&
+        isOptString(incoming(), 'adminNote', 500) && (
+          (incoming().status == 'MENUNGGU_RW' &&
+            incoming().rtVerified == true &&
+            incoming().rtStatementAccepted == true &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'rtVerified', 'rtVerifiedBy', 'rtVerifiedAt',
+              'rtNote', 'rtStatementAccepted', 'statusHistory', 'updatedAt'
+            ])) ||
+          (incoming().status == 'DITOLAK' &&
+            incoming().rtVerified == false &&
+            'rtNote' in incoming() && incoming().rtNote is string && incoming().rtNote.size() >= 3 &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'rtVerified', 'rtVerifiedBy', 'rtVerifiedAt',
+              'rtNote', 'adminNote', 'statusHistory', 'updatedAt'
+            ]))
+        );
+
+      // Action B: Ketua RW verifies or rejects RT-verified submission strictly in their own RW
+      allow update: if isSignedIn() && isValidId(submissionId) &&
+        isActiveRw() &&
+        existing().status == 'MENUNGGU_RW' &&
+        'rtVerified' in existing() && existing().rtVerified == true &&
+        existing().rw == staffRoleData().rw &&
+        incoming().userId == existing().userId &&
+        incoming().trackingCode == existing().trackingCode &&
+        incoming().serviceCode == existing().serviceCode &&
+        incoming().createdAt == existing().createdAt &&
+        isValidTimestamp(incoming().updatedAt) &&
+        incoming().statusHistory is list && incoming().statusHistory.size() >= 1 && incoming().statusHistory.size() <= 40 &&
+        isOptString(incoming(), 'rwVerifiedBy', 120) &&
+        isOptTimestamp(incoming(), 'rwVerifiedAt') &&
+        isOptString(incoming(), 'rwNote', 400) &&
+        isOptBool(incoming(), 'rwStatementAccepted') &&
+        isOptString(incoming(), 'adminNote', 500) && (
+          (incoming().status == 'MENUNGGU' &&
+            incoming().rwVerified == true &&
+            incoming().rwStatementAccepted == true &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'rwVerified', 'rwVerifiedBy', 'rwVerifiedAt',
+              'rwNote', 'rwStatementAccepted', 'statusHistory', 'updatedAt'
+            ])) ||
+          (incoming().status == 'DITOLAK' &&
+            incoming().rwVerified == false &&
+            'rwNote' in incoming() && incoming().rwNote is string && incoming().rwNote.size() >= 3 &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'rwVerified', 'rwVerifiedBy', 'rwVerifiedAt',
+              'rwNote', 'adminNote', 'statusHistory', 'updatedAt'
+            ]))
+        );
+
+      // Action C: Admin bypasses pending RT/RW verification when RT/RW has an issue
+      allow update: if isSignedIn() && isValidId(submissionId) &&
+        isAdmin() &&
+        existing().status in ['MENUNGGU_RT', 'MENUNGGU_RW'] &&
+        incoming().status == 'MENUNGGU' &&
+        incoming().rtVerified == true &&
+        incoming().rwVerified == true &&
+        incoming().bypassedByAdmin == true &&
+        'bypassReason' in incoming() && incoming().bypassReason is string &&
+        incoming().bypassReason.size() >= 3 && incoming().bypassReason.size() <= 400 &&
+        isOptString(incoming(), 'bypassedBy', 120) &&
+        isOptTimestamp(incoming(), 'bypassedAt') &&
+        isOptString(incoming(), 'rtVerifiedBy', 120) &&
+        isOptTimestamp(incoming(), 'rtVerifiedAt') &&
+        isOptString(incoming(), 'rtNote', 400) &&
+        isOptBool(incoming(), 'rtStatementAccepted') &&
+        isOptString(incoming(), 'rwVerifiedBy', 120) &&
+        isOptTimestamp(incoming(), 'rwVerifiedAt') &&
+        isOptString(incoming(), 'rwNote', 400) &&
+        isOptBool(incoming(), 'rwStatementAccepted') &&
+        incoming().statusHistory is list && incoming().statusHistory.size() >= 1 && incoming().statusHistory.size() <= 40 &&
+        isValidTimestamp(incoming().updatedAt) &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'status',
+          'rtVerified', 'rtVerifiedBy', 'rtVerifiedAt', 'rtNote', 'rtStatementAccepted',
+          'rwVerified', 'rwVerifiedBy', 'rwVerifiedAt', 'rwNote', 'rwStatementAccepted',
+          'bypassedByAdmin', 'bypassReason', 'bypassedBy', 'bypassedAt',
+          'statusHistory', 'updatedAt'
+        ]);
+
+      // Action D: Admin, Supervisor (FO-created), or Front Office (RT/RW-verified or own FO-created) logs PDF print / reprint count
+      allow update: if isSignedIn() && isValidId(submissionId) &&
+        existing().status in ['DISETUJUI', 'SELESAI'] &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'printCount', 'lastPrintedAt', 'updatedAt'
+        ]) &&
+        (isAdmin() || canFrontOfficeReadSubmission(existing()) || canSupervisorReadSubmission(existing())) &&
+        incoming().printCount is int &&
+        incoming().printCount == existing().printCount + 1 &&
+        isOptTimestamp(incoming(), 'lastPrintedAt') &&
+        isValidTimestamp(incoming().updatedAt);
+
+      // Action E: Admin, Supervisor, or Front Office updates status/notes/letter number/form data
+      // - Admin cannot advance past RT/RW without bypass.
+      // - Front Office acts only on RT+RW-verified citizen submissions (never on Front Office-created submissions).
+      // - Supervisor acts only on Front Office-created submissions (verify, process, approve, complete, reject).
+      allow update: if isSignedIn() && isValidId(submissionId) &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'status', 'adminNote', 'letterNumber', 'statusHistory',
+          'applicantName', 'applicantWhatsapp', 'nik', 'lingkungan',
+          'rw', 'rt', 'purpose', 'domicileSubtype', 'formData',
+          'updatedAt'
+        ]) &&
+        isValidStatus(incoming().status) &&
+        (
+          (isAdmin() &&
+            (!(existing().status in ['MENUNGGU_RT', 'MENUNGGU_RW']) ||
+              incoming().status in [existing().status, 'DITOLAK']) &&
+            (isFrontOfficeSubmission(existing()) || incoming().status != 'MENUNGGU_SUPERVISOR')) ||
+          (canFrontOfficeProcessSubmission(existing()) &&
+            existing().status in ['MENUNGGU', 'DIPROSES', 'DISETUJUI', 'SELESAI', 'DITOLAK'] &&
+            incoming().status in ['MENUNGGU', 'DIPROSES', 'DISETUJUI', 'SELESAI', 'DITOLAK']) ||
+          (canSupervisorReadSubmission(existing()) &&
+            existing().status in ['MENUNGGU_SUPERVISOR', 'DIPROSES', 'DISETUJUI', 'SELESAI', 'DITOLAK'] &&
+            incoming().status in ['MENUNGGU_SUPERVISOR', 'DIPROSES', 'DISETUJUI', 'SELESAI', 'DITOLAK'])
+        ) &&
+        incoming().applicantName is string && incoming().applicantName.size() >= 2 && incoming().applicantName.size() <= 120 &&
+        incoming().applicantWhatsapp is string && incoming().applicantWhatsapp.size() >= 6 && incoming().applicantWhatsapp.size() <= 30 &&
+        incoming().nik is string && incoming().nik.size() <= 20 &&
+        incoming().lingkungan is string && incoming().lingkungan.size() <= 40 &&
+        incoming().rw is string && incoming().rw.size() <= 10 &&
+        incoming().rt is string && incoming().rt.size() <= 10 &&
+        incoming().purpose is string && incoming().purpose.size() <= 300 &&
+        incoming().formData is map && incoming().formData.size() <= 50 &&
+        incoming().statusHistory is list && incoming().statusHistory.size() >= 1 && incoming().statusHistory.size() <= 40 &&
+        isOptString(incoming(), 'domicileSubtype', 30) &&
+        isOptString(incoming(), 'letterNumber', 80) &&
+        isOptString(incoming(), 'adminNote', 500) &&
+        isValidTimestamp(incoming().updatedAt);
+      allow delete: if isSignedIn() && isValidId(submissionId) && isAdmin();
+
+      // 7a. Compressed Photo Attachments (subcollection)
+      match /attachments/{slotId} {
+        allow get: if isSignedIn() && isValidId(submissionId) && isValidSlotId(slotId) && (
+          existing().userId == request.auth.uid ||
+          isAdmin() ||
+          (exists(/databases/$(database)/documents/submissions/$(submissionId)) &&
+            canStaffOrFrontOfficeReadSubmission(get(/databases/$(database)/documents/submissions/$(submissionId)).data))
+        );
+        allow list: if isSignedIn() && isValidId(submissionId) && (
+          resource.data.userId == request.auth.uid ||
+          isAdmin() ||
+          (exists(/databases/$(database)/documents/submissions/$(submissionId)) &&
+            canStaffOrFrontOfficeReadSubmission(get(/databases/$(database)/documents/submissions/$(submissionId)).data))
+        );
+        allow create: if isSignedIn() && isValidId(submissionId) && isValidSlotId(slotId) &&
+          isValidAttachment(incoming()) &&
+          incoming().slotId == slotId &&
+          incoming().userId == request.auth.uid &&
+          get(/databases/$(database)/documents/submissions/$(submissionId)).data.userId == request.auth.uid;
+        allow update: if isSignedIn() && isValidId(submissionId) && isValidSlotId(slotId) &&
+          isValidAttachment(incoming()) &&
+          incoming().userId == existing().userId &&
+          incoming().slotId == existing().slotId &&
+          incoming().createdAt == existing().createdAt &&
+          isAdmin();
+        allow delete: if isSignedIn() && isValidId(submissionId) && isValidSlotId(slotId) && isAdmin();
+      }
+    }
+
+    // 8. Centralized Citizen Database (Admin only)
+    match /citizens/{citizenId} {
+      allow get: if isSignedIn() && isValidId(citizenId) && isAdmin();
+      allow list: if isSignedIn() && isAdmin();
+      allow create: if isSignedIn() && isValidId(citizenId) &&
+        isValidCitizen(incoming()) &&
+        isAdmin();
+      allow update: if isSignedIn() && isValidId(citizenId) &&
+        isValidCitizen(incoming()) &&
+        incoming().createdAt == existing().createdAt &&
+        isAdmin() &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'nik', 'kkNumber', 'fullName', 'birthPlace', 'birthDate',
+          'gender', 'religion', 'maritalStatus', 'occupation', 'phone',
+          'lingkungan', 'rw', 'rt', 'addressDetail', 'notes', 'updatedAt'
+        ]);
+      allow delete: if isSignedIn() && isValidId(citizenId) && isAdmin();
+    }
+  }
+}

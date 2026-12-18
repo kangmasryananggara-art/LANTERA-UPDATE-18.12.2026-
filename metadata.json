@@ -1,0 +1,6 @@
+{
+  "name": "Lantera Mekarsari",
+  "description": "Layanan Administrasi Terpadu Kelurahan Mekarsari, Kecamatan Banjar, Kota Banjar untuk pengajuan surat warga, pelacakan status, pengaduan masyarakat, informasi kontak darurat, serta verifikasi dan pencetakan surat resmi bagi admin.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

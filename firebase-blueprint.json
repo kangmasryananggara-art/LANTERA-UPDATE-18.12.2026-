@@ -1,0 +1,281 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Registered user profile and optional citizen autofill biodata. Role is protected from self-escalation.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Firebase Auth UID matching document ID." },
+        "email": { "type": "string", "format": "email", "description": "Google account email address." },
+        "displayName": { "type": "string", "description": "Full display name." },
+        "phone": { "type": "string", "description": "Active WhatsApp phone number." },
+        "role": { "type": "string", "enum": ["warga", "rt", "rw", "front_office", "supervisor", "admin"], "description": "Display role assigned by server/admin." },
+        "nik": { "type": "string", "description": "16-digit Indonesian national identity number." },
+        "birthPlace": { "type": "string", "description": "Place of birth." },
+        "birthDate": { "type": "string", "description": "Date of birth string." },
+        "gender": { "type": "string", "description": "Laki-laki or Perempuan." },
+        "religion": { "type": "string", "description": "Religion in Indonesia." },
+        "maritalStatus": { "type": "string", "description": "Kawin or Belum Kawin." },
+        "occupation": { "type": "string", "description": "Occupation." },
+        "lingkungan": { "type": "string", "description": "Lingkungan in Kelurahan Mekarsari." },
+        "rw": { "type": "string", "description": "3-digit zero-padded RW code." },
+        "rt": { "type": "string", "description": "3-digit zero-padded RT code." },
+        "addressDetail": { "type": "string", "description": "Additional street/house address detail." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp on creation." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp on last update." }
+      },
+      "required": ["userId", "email", "displayName", "role", "createdAt", "updatedAt"]
+    },
+    "AdminGrant": {
+      "title": "AdminGrant",
+      "description": "Delegated staff/admin authorization record managed exclusively by primary admin kelurahan.mekarsari2007@gmail.com.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Granted user's Firebase Auth UID." },
+        "email": { "type": "string", "format": "email", "description": "Granted user's email." },
+        "displayName": { "type": "string", "description": "Granted user's display name." },
+        "addedBy": { "type": "string", "description": "UID of primary admin who granted access." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp on creation." }
+      },
+      "required": ["userId", "email", "displayName", "addedBy", "createdAt"]
+    },
+    "OfficialRecord": {
+      "title": "OfficialRecord",
+      "description": "Admin-only directory entry for a Ketua RT or Ketua RW in Kelurahan Mekarsari (25 RW, 99 RT).",
+      "type": "object",
+      "properties": {
+        "kodeWilayah": { "type": "string", "description": "Territory code such as RW01 or RW01-RT01." },
+        "role": { "type": "string", "enum": ["rt", "rw"] },
+        "rw": { "type": "string", "description": "3-digit zero-padded RW code." },
+        "rt": { "type": "string", "description": "3-digit zero-padded RT code, or empty for RW." },
+        "lingkungan": { "type": "string" },
+        "name": { "type": "string" },
+        "phone": { "type": "string" },
+        "jabatan": { "type": "string" },
+        "nik": { "type": "string", "description": "Optional NIK stored admin-only for reference." },
+        "credentialUsername": { "type": "string", "description": "Username associated with the active invite hash." },
+        "inviteId": { "type": "string", "description": "64-char SHA-256 hex ID of the corresponding /officialInvites document." },
+        "active": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["kodeWilayah", "role", "rw", "rt", "name", "jabatan", "active", "updatedAt"]
+    },
+    "OfficialInvite": {
+      "title": "OfficialInvite",
+      "description": "Single-use non-listable activation invite keyed by SHA-256(username:password). Contains no NIK, phone, or plaintext password.",
+      "type": "object",
+      "properties": {
+        "role": { "type": "string", "enum": ["rt", "rw"] },
+        "kodeWilayah": { "type": "string" },
+        "lingkungan": { "type": "string" },
+        "rw": { "type": "string" },
+        "rt": { "type": "string" },
+        "name": { "type": "string" },
+        "jabatan": { "type": "string" },
+        "claimed": { "type": "boolean" },
+        "claimedBy": { "type": "string" },
+        "claimedAt": { "type": "string", "format": "date-time" },
+        "createdBy": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["role", "kodeWilayah", "rw", "rt", "name", "jabatan", "claimed", "createdBy", "createdAt"]
+    },
+    "StaffRole": {
+      "title": "StaffRole",
+      "description": "Authoritative RT/RW territory authorization document keyed by Firebase Auth UID.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "email": { "type": "string", "format": "email" },
+        "role": { "type": "string", "enum": ["rt", "rw"] },
+        "kodeWilayah": { "type": "string" },
+        "lingkungan": { "type": "string" },
+        "rw": { "type": "string" },
+        "rt": { "type": "string" },
+        "name": { "type": "string" },
+        "jabatan": { "type": "string" },
+        "active": { "type": "boolean" },
+        "assignedBy": { "type": "string" },
+        "inviteId": { "type": "string" },
+        "username": { "type": "string", "description": "Normalized territory login username such as RW01 or RW08-RT05." },
+        "firstLoginAt": { "type": "string", "format": "date-time", "description": "Server timestamp of first RT/RW portal login." },
+        "lastLoginAt": { "type": "string", "format": "date-time", "description": "Server timestamp of most recent RT/RW portal login." },
+        "loginCount": { "type": "integer", "description": "Total number of successful RT/RW portal logins." },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "email", "role", "kodeWilayah", "rw", "rt", "name", "jabatan", "active", "assignedBy", "updatedAt"]
+    },
+    "OfficeSettings": {
+      "title": "OfficeSettings",
+      "description": "Kelurahan Mekarsari office details, signing official metadata, and letter counter.",
+      "type": "object",
+      "properties": {
+        "officeName": { "type": "string" },
+        "officeAddress": { "type": "string" },
+        "officePhone": { "type": "string" },
+        "officeEmail": { "type": "string" },
+        "officeWebsite": { "type": "string" },
+        "serviceHours": { "type": "string" },
+        "signerTitleLine1": { "type": "string" },
+        "signerTitleLine2": { "type": "string" },
+        "signerSubTitle": { "type": "string" },
+        "signerName": { "type": "string" },
+        "signerNip": { "type": "string" },
+        "letterCounter": { "type": "integer" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["officeName", "officeAddress", "officePhone", "officeEmail", "signerTitleLine1", "signerTitleLine2", "signerName", "signerNip", "letterCounter", "updatedAt"]
+    },
+    "LetterSubmission": {
+      "title": "LetterSubmission",
+      "description": "Administrative letter application record supporting citizen RT -> RW -> Front Office/Admin flow and Front Office -> Supervisor approval flow.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Owner UID (citizen or Front Office staff who submitted)." },
+        "trackingCode": { "type": "string", "description": "Human-readable tracking code." },
+        "serviceCode": {
+          "type": "string",
+          "enum": ["F.07", "F.09", "F.11", "F.13", "F.19", "F.20", "F.22", "F.23", "F.24", "F.27", "F.28", "F.38"]
+        },
+        "serviceName": { "type": "string" },
+        "domicileSubtype": { "type": "string" },
+        "status": {
+          "type": "string",
+          "enum": ["MENUNGGU_RT", "MENUNGGU_RW", "MENUNGGU_SUPERVISOR", "MENUNGGU", "DIPROSES", "DISETUJUI", "SELESAI", "DITOLAK"]
+        },
+        "applicantName": { "type": "string" },
+        "applicantEmail": { "type": "string", "format": "email" },
+        "applicantWhatsapp": { "type": "string" },
+        "nik": { "type": "string" },
+        "lingkungan": { "type": "string" },
+        "rw": { "type": "string" },
+        "rt": { "type": "string" },
+        "purpose": { "type": "string" },
+        "formData": { "type": "object", "description": "Key-value map of template-specific string fields." },
+        "attachmentSlots": { "type": "array", "description": "Uploaded attachment slot identifiers." },
+        "statusHistory": { "type": "array", "description": "Chronological timeline of status transitions." },
+        "letterNumber": { "type": "string" },
+        "adminNote": { "type": "string" },
+        "statementAccepted": { "type": "boolean" },
+        "printCount": { "type": "integer" },
+        "lastPrintedAt": { "type": "string", "format": "date-time" },
+        "rtVerified": { "type": "boolean" },
+        "rtVerifiedBy": { "type": "string" },
+        "rtVerifiedAt": { "type": "string", "format": "date-time" },
+        "rtNote": { "type": "string" },
+        "rtStatementAccepted": { "type": "boolean" },
+        "rwVerified": { "type": "boolean" },
+        "rwVerifiedBy": { "type": "string" },
+        "rwVerifiedAt": { "type": "string", "format": "date-time" },
+        "rwNote": { "type": "string" },
+        "rwStatementAccepted": { "type": "boolean" },
+        "bypassedByAdmin": { "type": "boolean" },
+        "bypassReason": { "type": "string" },
+        "bypassedBy": { "type": "string" },
+        "bypassedAt": { "type": "string", "format": "date-time" },
+        "createdByRole": { "type": "string", "enum": ["warga", "front_office"], "description": "Originator role. Front Office submissions require Supervisor approval." },
+        "createdByName": { "type": "string", "description": "Display name of Front Office staff who created the submission." },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "userId", "trackingCode", "serviceCode", "serviceName", "status",
+        "applicantName", "applicantEmail", "applicantWhatsapp", "nik",
+        "lingkungan", "rw", "rt", "purpose", "formData", "attachmentSlots",
+        "statusHistory", "statementAccepted", "printCount", "createdAt", "updatedAt"
+      ]
+    },
+    "SubmissionAttachment": {
+      "title": "SubmissionAttachment",
+      "description": "Compressed image requirement stored in a dedicated subcollection document to keep submission reads fast and under 1MB.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Denormalized owner UID matching parent submission." },
+        "slotId": {
+          "type": "string",
+          "enum": [
+            "ktp", "ktp_alm", "ktp_pimpinan", "kk", "bukti_desil",
+            "sk_pendirian", "akta_cerai", "kia", "bukti_penghasilan",
+            "kegiatan_usaha", "pengantar_rtrw", "surat_rs", "pendukung_1", "pendukung_2"
+          ]
+        },
+        "label": { "type": "string" },
+        "mimeType": { "type": "string" },
+        "base64Data": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "slotId", "label", "mimeType", "base64Data", "createdAt"]
+    },
+    "CitizenRecord": {
+      "title": "CitizenRecord",
+      "description": "Centralized population record managed exclusively by Kelurahan Mekarsari admins.",
+      "type": "object",
+      "properties": {
+        "nik": { "type": "string" },
+        "kkNumber": { "type": "string" },
+        "fullName": { "type": "string" },
+        "birthPlace": { "type": "string" },
+        "birthDate": { "type": "string" },
+        "gender": { "type": "string" },
+        "religion": { "type": "string" },
+        "maritalStatus": { "type": "string" },
+        "occupation": { "type": "string" },
+        "phone": { "type": "string" },
+        "lingkungan": { "type": "string" },
+        "rw": { "type": "string" },
+        "rt": { "type": "string" },
+        "addressDetail": { "type": "string" },
+        "notes": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["nik", "fullName", "gender", "religion", "maritalStatus", "lingkungan", "rw", "rt", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "User profiles scoped to owner UID; readable by admins for access management."
+    },
+    "/admins/{userId}": {
+      "schema": { "$ref": "#/entities/AdminGrant" },
+      "description": "Delegated admin access grants controlled solely by primary admin."
+    },
+    "/frontOffices/{userId}": {
+      "schema": { "$ref": "#/entities/AdminGrant" },
+      "description": "Front Office (submission entry, limited verification, and print) access grants controlled solely by primary admin."
+    },
+    "/supervisors/{userId}": {
+      "schema": { "$ref": "#/entities/AdminGrant" },
+      "description": "Supervisor (direct manager of Front Office, verifies/approves/rejects Front Office-created submissions) access grants controlled solely by primary admin."
+    },
+    "/officials/{kodeWilayah}": {
+      "schema": { "$ref": "#/entities/OfficialRecord" },
+      "description": "Admin-only RT/RW official directory and NIK/credential metadata."
+    },
+    "/officialInvites/{inviteId}": {
+      "schema": { "$ref": "#/entities/OfficialInvite" },
+      "description": "Single-use SHA-256 keyed activation invites for RT/RW Google accounts."
+    },
+    "/staffRoles/{userId}": {
+      "schema": { "$ref": "#/entities/StaffRole" },
+      "description": "Authoritative RT/RW territory authorization bindings keyed by Firebase Auth UID."
+    },
+    "/settings/{settingId}": {
+      "schema": { "$ref": "#/entities/OfficeSettings" },
+      "description": "Global office metadata and signer settings (document id: office)."
+    },
+    "/submissions/{submissionId}": {
+      "schema": { "$ref": "#/entities/LetterSubmission" },
+      "description": "Letter application submissions. Citizens see own; RT sees own RT/RW; RW sees RT-verified in own RW; Front Office sees RT+RW-verified citizen submissions and own created submissions (cannot self-approve); Supervisor sees and processes only Front Office-created submissions; admins manage all."
+    },
+    "/submissions/{submissionId}/attachments/{slotId}": {
+      "schema": { "$ref": "#/entities/SubmissionAttachment" },
+      "description": "Compressed photo attachments readable by owner, assigned RT/RW verifier, Front Office (after RT+RW verified or own created), Supervisor (for Front Office-created submissions), and admin."
+    },
+    "/citizens/{citizenId}": {
+      "schema": { "$ref": "#/entities/CitizenRecord" },
+      "description": "Centralized citizen registry accessible exclusively by admins."
+    }
+  }
+}
