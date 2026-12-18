@@ -68,6 +68,8 @@ fun friendlyErrorMessage(error: Throwable, fallback: String = "Terjadi kesalahan
             "Kuota harian database tercapai. Silakan coba lagi besok."
         FirebaseFirestoreException.Code.NOT_FOUND ->
             "Data yang diminta tidak ditemukan."
+        FirebaseFirestoreException.Code.FAILED_PRECONDITION ->
+            "Indeks database sedang disiapkan. Pastikan indeks Firestore sudah diterapkan lalu coba lagi."
         else -> firestoreError?.localizedMessage?.takeIf { it.isNotBlank() }
             ?: error.localizedMessage?.takeIf { it.isNotBlank() }
             ?: fallback

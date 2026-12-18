@@ -86,6 +86,7 @@ import com.example.data.model.StaffRole
 import com.example.data.model.UserProfile
 import com.example.ui.components.EmptyStateCard
 import com.example.ui.components.LanteraDropdown
+import com.example.ui.components.LoadMoreListFooter
 import com.example.ui.theme.LanteraTheme
 import com.example.util.ExcelExporter
 import com.example.util.FormatUtils
@@ -123,6 +124,9 @@ fun AdminOfficialsScreen(
     onRevokeStaff: (staff: StaffRole, onDone: () -> Unit) -> Unit,
     onToast: (String) -> Unit,
     onBack: () -> Unit,
+    hasMoreUsers: Boolean = false,
+    isLoadingMoreUsers: Boolean = false,
+    onLoadMoreUsers: () -> Unit = {},
 ) {
     BackHandler(onBack = onBack)
 
@@ -473,6 +477,9 @@ fun AdminOfficialsScreen(
             official = currentEdit,
             linkedStaff = linked,
             assignableUsers = assignableUsers,
+            hasMoreUsers = hasMoreUsers,
+            isLoadingMoreUsers = isLoadingMoreUsers,
+            onLoadMoreUsers = onLoadMoreUsers,
             isBusy = isBusy,
             onSave = { updated, user, pass ->
                 onSaveOfficial(updated, user, pass) { editingOfficial = null }
@@ -760,6 +767,9 @@ private fun EditOfficialDialog(
     official: OfficialRecord,
     linkedStaff: StaffRole?,
     assignableUsers: List<UserProfile>,
+    hasMoreUsers: Boolean,
+    isLoadingMoreUsers: Boolean,
+    onLoadMoreUsers: () -> Unit,
     isBusy: Boolean,
     onSave: (OfficialRecord, String, String) -> Unit,
     onResetAccess: (OfficialRecord, StaffRole?, String, String) -> Unit,
@@ -961,6 +971,12 @@ private fun EditOfficialDialog(
                         onSelect = { selectedUserLabel = it },
                         enabled = !isBusy,
                     )
+                    LoadMoreListFooter(
+                        hasMore = hasMoreUsers,
+                        isLoadingMore = isLoadingMoreUsers,
+                        onLoadMore = onLoadMoreUsers,
+                        testTag = "admin_officials_users_load_more",
+                    )
                     val pickedUser = assignableUsers.firstOrNull {
                         "${it.displayName.ifBlank { it.email }} (${it.email})" == selectedUserLabel
                     }
@@ -974,6 +990,14 @@ private fun EditOfficialDialog(
                         Spacer(Modifier.width(6.dp))
                         Text("Tautkan Akun Google")
                     }
+                }
+                if (assignableUsers.isEmpty() && (hasMoreUsers || isLoadingMoreUsers)) {
+                    LoadMoreListFooter(
+                        hasMore = hasMoreUsers,
+                        isLoadingMore = isLoadingMoreUsers,
+                        onLoadMore = onLoadMoreUsers,
+                        testTag = "admin_officials_users_load_more",
+                    )
                 }
             }
         },

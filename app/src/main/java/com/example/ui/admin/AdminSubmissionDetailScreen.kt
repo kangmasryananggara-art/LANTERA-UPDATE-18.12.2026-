@@ -160,7 +160,9 @@ fun AdminSubmissionDetailScreen(
     val isSupervisor = viewerRole == AppRole.SUPERVISOR
     val isAdmin = viewerRole == AppRole.ADMIN
     val isFoCreated = submission.createdByFrontOffice()
-    val readOnlyForFrontOffice = isFrontOffice && (submission.lockedForAdmin() || isFoCreated)
+    val isTerminal = submission.status == SubmissionStatus.SELESAI.name || submission.status == SubmissionStatus.DITOLAK.name
+    val readOnlyForFrontOffice = (isFrontOffice && (submission.lockedForAdmin() || isFoCreated || isTerminal)) ||
+        (isSupervisor && isTerminal)
     BackHandler(onBack = onBack)
 
     var selectedStatus by remember(submission.id, submission.status) { mutableStateOf(submission.statusEnum()) }

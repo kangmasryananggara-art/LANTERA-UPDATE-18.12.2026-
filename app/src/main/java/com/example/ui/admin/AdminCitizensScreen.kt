@@ -65,6 +65,7 @@ import com.example.ui.components.EmptyStateCard
 import com.example.ui.components.ErrorStateCard
 import com.example.ui.components.LanteraDatePickerField
 import com.example.ui.components.LanteraDropdown
+import com.example.ui.components.LoadMoreListFooter
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -74,6 +75,9 @@ fun AdminCitizensScreen(
     isBusy: Boolean,
     onSaveCitizen: (CitizenRecord, () -> Unit) -> Unit,
     onDeleteCitizen: (String) -> Unit,
+    hasMore: Boolean = false,
+    isLoadingMore: Boolean = false,
+    onLoadMore: () -> Unit = {},
 ) {
     var query by remember { mutableStateOf("") }
     var lingkunganFilter by remember { mutableStateOf<String?>(null) }
@@ -171,13 +175,24 @@ fun AdminCitizensScreen(
                         }
                     }
                     if (filtered.isEmpty()) {
-                        Box(Modifier.fillMaxWidth().widthIn(max = 760.dp).padding(16.dp)) {
+                        Column(
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                            modifier = Modifier.fillMaxWidth().widthIn(max = 760.dp).padding(16.dp),
+                        ) {
                             EmptyStateCard(
                                 title = "Belum ada data warga",
                                 subtitle = "Tambahkan data kependudukan baru dengan tombol + atau simpan langsung dari pengajuan surat warga.",
                                 actionLabel = "Tambah Warga",
                                 onAction = { editingCitizen = CitizenRecord(); showFormSheet = true },
                             )
+                            if (citizensState.data.isNotEmpty()) {
+                                LoadMoreListFooter(
+                                    hasMore = hasMore,
+                                    isLoadingMore = isLoadingMore,
+                                    onLoadMore = onLoadMore,
+                                    testTag = "admin_citizens_load_more",
+                                )
+                            }
                         }
                     } else {
                         LazyColumn(
@@ -228,6 +243,18 @@ fun AdminCitizensScreen(
                                                 Icon(Icons.Outlined.Delete, contentDescription = "Hapus warga", tint = MaterialTheme.colorScheme.error)
                                             }
                                         }
+                                    }
+                                }
+                            }
+                            if (hasMore || isLoadingMore) {
+                                item(key = "load_more_footer") {
+                                    Box(Modifier.fillMaxWidth().widthIn(max = 760.dp)) {
+                                        LoadMoreListFooter(
+                                            hasMore = hasMore,
+                                            isLoadingMore = isLoadingMore,
+                                            onLoadMore = onLoadMore,
+                                            testTag = "admin_citizens_load_more",
+                                        )
                                     }
                                 }
                             }

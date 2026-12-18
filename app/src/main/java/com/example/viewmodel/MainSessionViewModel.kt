@@ -15,18 +15,25 @@ import com.example.data.model.OfficialRecord
 import com.example.data.model.OfficialsCatalog
 import com.example.data.model.ServiceDefinition
 import com.example.data.model.StaffRole
+import com.example.data.model.StatusHistoryEntry
 import com.example.data.model.SubmissionAttachment
 import com.example.data.model.SubmissionStatus
 import com.example.data.model.UiState
 import com.example.data.model.UserProfile
+import com.example.data.repository.AdminDashboardCounts
+import com.example.data.repository.FrontOfficeCursor
 import com.example.data.repository.LanteraRepository
 import com.example.data.repository.PendingAttachmentUpload
+import com.example.data.repository.SubmissionQueryScope
 import com.google.firebase.Firebase
+import com.google.firebase.Timestamp
 import com.google.firebase.auth.auth
 import com.example.util.FormatUtils
 import com.example.util.NotificationHelper
+import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -35,10 +42,13 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onEach
+import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
 data class InAppAlert(
@@ -109,53 +119,201 @@ class MainSessionViewModel(
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT), OfficeSettings())
 
-    val submissionsState: StateFlow<UiState<List<LetterSubmission>>> = when (role) {
-        AppRole.ADMIN -> repository.observeAllSubmissionsForAdmin()
-        AppRole.SUPERVISOR -> repository.observeSubmissionsForSupervisor()
-        AppRole.FRONT_OFFICE -> repository.observeSubmissionsForFrontOffice(currentUserId)
-        AppRole.RT -> if (staffRole != null) {
-            repository.observeSubmissionsForRt(staffRole.rw, staffRole.rt)
-        } else {
-            flowOf(emptyList())
+    private sealed interface SubmissionCursor {
+        val hasMore: Boolean
+
+        data class Single(
+            val lastDoc: DocumentSnapshot?,
+            override val hasMore: Boolean,
+        ) : SubmissionCursor
+
+        data class FrontOffice(
+            val cursor: FrontOfficeCursor,
+        ) : SubmissionCursor {
+            override val hasMore: Boolean get() = cursor.hasMore
         }
-        AppRole.RW -> if (staffRole != null) {
-            repository.observeSubmissionsForRw(staffRole.rw)
-        } else {
-            flowOf(emptyList())
-        }
-        AppRole.WARGA -> repository.observeSubmissionsForCitizen(currentUserId)
     }
-        .onEach { list -> evaluateStatusChanges(list) }
-        .map<List<LetterSubmission>, UiState<List<LetterSubmission>>> { UiState.Success(it) }
-        .catch { err ->
-            val root = rethrowPureCancellation(err)
-            Log.w(TAG, "observeSubmissions failed", root)
-            emit(UiState.Error(friendlyErrorMessage(root, "Gagal memuat daftar pengajuan.")))
-        }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT), UiState.Loading)
 
-    val citizensState: StateFlow<UiState<List<CitizenRecord>>> = (
-        if (isAdmin) repository.observeCitizens()
-        else flowOf(emptyList())
-        )
-        .map<List<CitizenRecord>, UiState<List<CitizenRecord>>> { UiState.Success(it) }
-        .catch { err ->
-            val root = rethrowPureCancellation(err)
-            Log.w(TAG, "observeCitizens failed", root)
-            emit(UiState.Error(friendlyErrorMessage(root, "Gagal memuat data warga.")))
-        }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT), UiState.Loading)
+    private val _dashboardCounts = MutableStateFlow(AdminDashboardCounts())
+    val dashboardCounts: StateFlow<AdminDashboardCounts> = _dashboardCounts.asStateFlow()
 
-    val allUsers: StateFlow<List<UserProfile>> = (
-        if (isAdmin) repository.observeAllUsers()
-        else flowOf(emptyList())
-        )
-        .catch { err ->
-            rethrowPureCancellation(err)
-            Log.w(TAG, "observeAllUsers failed", err)
-            emit(emptyList())
+    private val _extraSubmissions = MutableStateFlow<List<LetterSubmission>>(emptyList())
+    private val _submissionsHasMore = MutableStateFlow(false)
+    val submissionsHasMore: StateFlow<Boolean> = _submissionsHasMore.asStateFlow()
+    private val _submissionsLoadingMore = MutableStateFlow(false)
+    val submissionsLoadingMore: StateFlow<Boolean> = _submissionsLoadingMore.asStateFlow()
+    private var submissionsHeadCursor: SubmissionCursor? = null
+    private var submissionsLoadedMoreCursor: SubmissionCursor? = null
+    private var submissionsGeneration = 0
+
+    private val _extraCitizens = MutableStateFlow<List<CitizenRecord>>(emptyList())
+    private val _citizensHasMore = MutableStateFlow(false)
+    val citizensHasMore: StateFlow<Boolean> = _citizensHasMore.asStateFlow()
+    private val _citizensLoadingMore = MutableStateFlow(false)
+    val citizensLoadingMore: StateFlow<Boolean> = _citizensLoadingMore.asStateFlow()
+    private var citizensHeadCursor: DocumentSnapshot? = null
+    private var citizensLoadedMoreCursor: DocumentSnapshot? = null
+    private var citizensGeneration = 0
+
+    private val _extraUsers = MutableStateFlow<List<UserProfile>>(emptyList())
+    private val _usersHasMore = MutableStateFlow(false)
+    val usersHasMore: StateFlow<Boolean> = _usersHasMore.asStateFlow()
+    private val _usersLoadingMore = MutableStateFlow(false)
+    val usersLoadingMore: StateFlow<Boolean> = _usersLoadingMore.asStateFlow()
+    private var usersHeadCursor: DocumentSnapshot? = null
+    private var usersLoadedMoreCursor: DocumentSnapshot? = null
+    private var usersGeneration = 0
+
+    private fun submissionScopeOrNull(): SubmissionQueryScope? = when (role) {
+        AppRole.ADMIN -> SubmissionQueryScope.Admin
+        AppRole.SUPERVISOR -> SubmissionQueryScope.Supervisor
+        AppRole.RT -> staffRole?.let { SubmissionQueryScope.Rt(it.rw, it.rt) }
+        AppRole.RW -> staffRole?.let { SubmissionQueryScope.Rw(it.rw) }
+        AppRole.WARGA -> SubmissionQueryScope.Citizen(currentUserId)
+        AppRole.FRONT_OFFICE -> null
+    }
+
+    private fun submissionsHeadFlow(): Flow<UiState<List<LetterSubmission>>> {
+        val rawFlow: Flow<Pair<List<LetterSubmission>, SubmissionCursor>> = when (role) {
+            AppRole.FRONT_OFFICE -> repository.observeFrontOfficeSubmissionsHead(currentUserId)
+                .map { page -> page.items to SubmissionCursor.FrontOffice(page.cursor) }
+            else -> {
+                val scope = submissionScopeOrNull()
+                if (scope != null) {
+                    repository.observeSubmissionsHead(scope)
+                        .map { page -> page.items to SubmissionCursor.Single(page.lastDocument, page.hasMore) }
+                } else {
+                    flowOf(emptyList<LetterSubmission>() to SubmissionCursor.Single(null, false))
+                }
+            }
         }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT), emptyList())
+        return rawFlow
+            .onStart {
+                submissionsGeneration++
+                _extraSubmissions.value = emptyList()
+                submissionsHeadCursor = null
+                submissionsLoadedMoreCursor = null
+                _submissionsHasMore.value = false
+                _submissionsLoadingMore.value = false
+            }
+            .onEach { (headItems, cursor) ->
+                submissionsHeadCursor = cursor
+                if (submissionsLoadedMoreCursor == null) {
+                    _submissionsHasMore.value = cursor.hasMore
+                }
+                evaluateStatusChanges(headItems)
+                repository.cacheSubmissions(headItems, replace = _extraSubmissions.value.isEmpty())
+            }
+            .map<Pair<List<LetterSubmission>, SubmissionCursor>, UiState<List<LetterSubmission>>> { (items, _) ->
+                UiState.Success(items)
+            }
+            .catch { err ->
+                val root = rethrowPureCancellation(err)
+                Log.w(TAG, "observeSubmissions failed", root)
+                emit(UiState.Error(friendlyErrorMessage(root, "Gagal memuat daftar pengajuan.")))
+            }
+    }
+
+    val submissionsState: StateFlow<UiState<List<LetterSubmission>>> =
+        combine(submissionsHeadFlow(), _extraSubmissions) { headState, extra ->
+            when (headState) {
+                is UiState.Success -> {
+                    if (extra.isEmpty()) {
+                        headState
+                    } else {
+                        val merged = (extra + headState.data)
+                            .associateBy { it.id }
+                            .values
+                            .sortedByDescending { it.createdAt?.toDate()?.time ?: Long.MAX_VALUE }
+                        UiState.Success(merged)
+                    }
+                }
+                else -> headState
+            }
+        }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT), UiState.Loading)
+
+    private fun citizensHeadFlow(): Flow<UiState<List<CitizenRecord>>> {
+        if (!isAdmin) return flowOf(UiState.Success(emptyList()))
+        return repository.observeCitizensHead()
+            .onStart {
+                citizensGeneration++
+                _extraCitizens.value = emptyList()
+                citizensHeadCursor = null
+                citizensLoadedMoreCursor = null
+                _citizensHasMore.value = false
+                _citizensLoadingMore.value = false
+            }
+            .onEach { page ->
+                citizensHeadCursor = page.lastDocument
+                if (citizensLoadedMoreCursor == null) {
+                    _citizensHasMore.value = page.hasMore && page.lastDocument != null
+                }
+                repository.cacheCitizens(page.items, replace = _extraCitizens.value.isEmpty())
+            }
+            .map<com.example.data.repository.PageResult<CitizenRecord>, UiState<List<CitizenRecord>>> { page ->
+                UiState.Success(page.items)
+            }
+            .catch { err ->
+                val root = rethrowPureCancellation(err)
+                Log.w(TAG, "observeCitizens failed", root)
+                emit(UiState.Error(friendlyErrorMessage(root, "Gagal memuat data warga.")))
+            }
+    }
+
+    val citizensState: StateFlow<UiState<List<CitizenRecord>>> =
+        combine(citizensHeadFlow(), _extraCitizens) { headState, extra ->
+            when (headState) {
+                is UiState.Success -> {
+                    if (extra.isEmpty()) {
+                        headState
+                    } else {
+                        val merged = (extra + headState.data)
+                            .associateBy { it.id }
+                            .values
+                            .sortedBy { it.fullName.lowercase() }
+                        UiState.Success(merged)
+                    }
+                }
+                else -> headState
+            }
+        }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT), UiState.Loading)
+
+    private fun usersHeadFlow(): Flow<List<UserProfile>> {
+        if (!isAdmin) return flowOf(emptyList())
+        return repository.observeUsersHead()
+            .onStart {
+                usersGeneration++
+                _extraUsers.value = emptyList()
+                usersHeadCursor = null
+                usersLoadedMoreCursor = null
+                _usersHasMore.value = false
+                _usersLoadingMore.value = false
+            }
+            .onEach { page ->
+                usersHeadCursor = page.lastDocument
+                if (usersLoadedMoreCursor == null) {
+                    _usersHasMore.value = page.hasMore && page.lastDocument != null
+                }
+            }
+            .map { it.items }
+            .catch { err ->
+                rethrowPureCancellation(err)
+                Log.w(TAG, "observeAllUsers failed", err)
+                emit(emptyList())
+            }
+    }
+
+    val allUsers: StateFlow<List<UserProfile>> =
+        combine(usersHeadFlow(), _extraUsers) { head, extra ->
+            if (extra.isEmpty()) {
+                head
+            } else {
+                (extra + head)
+                    .associateBy { it.userId.ifBlank { it.id } }
+                    .values
+                    .sortedBy { it.displayName.lowercase() }
+            }
+        }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT), emptyList())
 
     val officials: StateFlow<List<OfficialRecord>> = (
         if (isAdmin) repository.observeOfficials().map { OfficialsCatalog.mergeWithRemote(it) }
@@ -191,6 +349,182 @@ class MainSessionViewModel(
                 pendingStatusSnapshot = null
                 evaluateStatusChanges(pending)
             }
+        }
+        if (isAdmin) {
+            refreshDashboardCounts()
+        }
+    }
+
+    fun refreshDashboardCounts() {
+        if (!isAdmin) return
+        viewModelScope.launch {
+            _dashboardCounts.value = repository.fetchAdminDashboardCounts()
+        }
+    }
+
+    fun loadMoreSubmissions() {
+        if (_submissionsLoadingMore.value || !_submissionsHasMore.value) return
+        val cursor = submissionsLoadedMoreCursor ?: submissionsHeadCursor ?: return
+        if (!cursor.hasMore) {
+            _submissionsHasMore.value = false
+            return
+        }
+        val gen = submissionsGeneration
+        viewModelScope.launch {
+            _submissionsLoadingMore.value = true
+            when (cursor) {
+                is SubmissionCursor.Single -> {
+                    val lastDoc = cursor.lastDoc
+                    val scope = submissionScopeOrNull()
+                    if (lastDoc == null || scope == null) {
+                        if (gen == submissionsGeneration) _submissionsHasMore.value = false
+                    } else {
+                        repository.fetchMoreSubmissions(scope, lastDoc)
+                            .onSuccess { page ->
+                                if (gen != submissionsGeneration) return@onSuccess
+                                val nextCursor = SubmissionCursor.Single(
+                                    lastDoc = page.lastDocument,
+                                    hasMore = page.hasMore && page.lastDocument != null,
+                                )
+                                submissionsLoadedMoreCursor = nextCursor
+                                _submissionsHasMore.value = nextCursor.hasMore
+                                if (page.items.isNotEmpty()) {
+                                    _extraSubmissions.update { prev ->
+                                        (prev + page.items).associateBy { it.id }.values.toList()
+                                    }
+                                    repository.cacheSubmissions(page.items, replace = false)
+                                    mergeSeenStatusesSilently(page.items)
+                                }
+                            }
+                            .onFailure { err ->
+                                if (gen == submissionsGeneration) {
+                                    _toast.tryEmit(friendlyErrorMessage(err, "Gagal memuat pengajuan lainnya."))
+                                }
+                            }
+                    }
+                }
+                is SubmissionCursor.FrontOffice -> {
+                    repository.fetchMoreFrontOfficeSubmissions(currentUserId, cursor.cursor)
+                        .onSuccess { page ->
+                            if (gen != submissionsGeneration) return@onSuccess
+                            val nextCursor = SubmissionCursor.FrontOffice(page.cursor)
+                            submissionsLoadedMoreCursor = nextCursor
+                            _submissionsHasMore.value = nextCursor.hasMore
+                            if (page.items.isNotEmpty()) {
+                                _extraSubmissions.update { prev ->
+                                    (prev + page.items).associateBy { it.id }.values.toList()
+                                }
+                                repository.cacheSubmissions(page.items, replace = false)
+                                mergeSeenStatusesSilently(page.items)
+                            }
+                        }
+                        .onFailure { err ->
+                            if (gen == submissionsGeneration) {
+                                _toast.tryEmit(friendlyErrorMessage(err, "Gagal memuat pengajuan lainnya."))
+                            }
+                        }
+                }
+            }
+            if (gen == submissionsGeneration) {
+                _submissionsLoadingMore.value = false
+            }
+        }
+    }
+
+    fun loadMoreCitizens() {
+        if (!isAdmin || _citizensLoadingMore.value || !_citizensHasMore.value) return
+        val cursor = citizensLoadedMoreCursor ?: citizensHeadCursor
+        if (cursor == null) {
+            _citizensHasMore.value = false
+            return
+        }
+        val gen = citizensGeneration
+        viewModelScope.launch {
+            _citizensLoadingMore.value = true
+            repository.fetchMoreCitizens(cursor)
+                .onSuccess { page ->
+                    if (gen != citizensGeneration) return@onSuccess
+                    citizensLoadedMoreCursor = page.lastDocument ?: cursor
+                    _citizensHasMore.value = page.hasMore && page.lastDocument != null
+                    if (page.items.isNotEmpty()) {
+                        _extraCitizens.update { prev ->
+                            (prev + page.items).associateBy { it.id }.values.toList()
+                        }
+                        repository.cacheCitizens(page.items, replace = false)
+                    }
+                }
+                .onFailure { err ->
+                    if (gen == citizensGeneration) {
+                        _toast.tryEmit(friendlyErrorMessage(err, "Gagal memuat data warga lainnya."))
+                    }
+                }
+            if (gen == citizensGeneration) {
+                _citizensLoadingMore.value = false
+            }
+        }
+    }
+
+    fun loadMoreUsers() {
+        if (!isAdmin || _usersLoadingMore.value || !_usersHasMore.value) return
+        val cursor = usersLoadedMoreCursor ?: usersHeadCursor
+        if (cursor == null) {
+            _usersHasMore.value = false
+            return
+        }
+        val gen = usersGeneration
+        viewModelScope.launch {
+            _usersLoadingMore.value = true
+            repository.fetchMoreUsers(cursor)
+                .onSuccess { page ->
+                    if (gen != usersGeneration) return@onSuccess
+                    usersLoadedMoreCursor = page.lastDocument ?: cursor
+                    _usersHasMore.value = page.hasMore && page.lastDocument != null
+                    if (page.items.isNotEmpty()) {
+                        _extraUsers.update { prev ->
+                            (prev + page.items).associateBy { it.userId.ifBlank { it.id } }.values.toList()
+                        }
+                    }
+                }
+                .onFailure { err ->
+                    if (gen == usersGeneration) {
+                        _toast.tryEmit(friendlyErrorMessage(err, "Gagal memuat daftar pengguna lainnya."))
+                    }
+                }
+            if (gen == usersGeneration) {
+                _usersLoadingMore.value = false
+            }
+        }
+    }
+
+    private fun patchExtraSubmission(submissionId: String, transform: (LetterSubmission) -> LetterSubmission) {
+        _extraSubmissions.update { list ->
+            if (list.none { it.id == submissionId }) list
+            else list.map { if (it.id == submissionId) transform(it) else it }
+        }
+    }
+
+    private fun patchExtraCitizen(citizenId: String, transform: (CitizenRecord) -> CitizenRecord) {
+        _extraCitizens.update { list ->
+            if (list.none { it.id == citizenId }) list
+            else list.map { if (it.id == citizenId) transform(it) else it }
+        }
+    }
+
+    private fun patchExtraUserRole(userId: String, newRoleKey: String) {
+        _extraUsers.update { list ->
+            if (list.none { it.userId == userId }) list
+            else list.map { if (it.userId == userId) it.copy(role = newRoleKey) else it }
+        }
+    }
+
+    private fun mergeSeenStatusesSilently(items: List<LetterSubmission>) {
+        if (items.isEmpty()) return
+        val prev = lastKnownStatuses ?: return
+        val additions = items.associate { it.id to it.status }
+        val merged = (additions + prev).entries.toList().takeLast(MAX_SEEN_STATUSES).associate { it.key to it.value }
+        if (merged != prev) {
+            lastKnownStatuses = merged
+            viewModelScope.launch { preferences.saveSeenStatuses(currentUserId, merged) }
         }
     }
 
@@ -235,9 +569,13 @@ class MainSessionViewModel(
                 changed.add(Triple(sub, oldStatus, sub.status))
             }
         }
-        if (currentMap != prev) {
-            lastKnownStatuses = currentMap
-            viewModelScope.launch { preferences.saveSeenStatuses(currentUserId, currentMap) }
+        val mergedMap = ((prev - currentMap.keys) + currentMap).entries
+            .toList()
+            .takeLast(MAX_SEEN_STATUSES)
+            .associate { it.key to it.value }
+        if (mergedMap != prev) {
+            lastKnownStatuses = mergedMap
+            viewModelScope.launch { preferences.saveSeenStatuses(currentUserId, mergedMap) }
         }
         for ((sub, oldStatus, newStatusRaw) in changed) {
             val newStatus = SubmissionStatus.fromRaw(newStatusRaw)
@@ -422,6 +760,45 @@ class MainSessionViewModel(
             )
             _busy.value = false
             result.onSuccess {
+                val now = Timestamp.now()
+                val isStatusChanged = newStatus.name != submission.status
+                val noteForHistory = statusChangedNote ?: when {
+                    isStatusChanged && adminNote.isNotBlank() -> adminNote.trim()
+                    isStatusChanged -> "Status diperbarui menjadi ${newStatus.label}."
+                    isSupervisor -> "Data pengajuan diperbarui oleh Supervisor."
+                    isFrontOffice -> "Data pengajuan diperbarui oleh Front Office."
+                    else -> "Data pengajuan diperbarui oleh admin."
+                }
+                val cleanRw = OfficialsCatalog.normalizeTerritoryCode(updatedRw).ifBlank { updatedRw.trim() }.take(10)
+                val cleanRt = OfficialsCatalog.normalizeTerritoryCode(updatedRt).ifBlank { updatedRt.trim() }.take(10)
+                val cleanedForm = updatedFormData.entries
+                    .filter { it.key.isNotBlank() && it.value.isNotBlank() }
+                    .take(48)
+                    .associate { it.key.take(60) to it.value.trim().take(400) }
+                patchExtraSubmission(submission.id) { current ->
+                    val nextHistory = (current.statusHistory + StatusHistoryEntry(
+                        status = newStatus.name,
+                        note = noteForHistory.take(300),
+                        actorName = actor.ifBlank { "Admin Kelurahan" }.take(100),
+                        actorRole = actorRole,
+                        timestampMillis = System.currentTimeMillis(),
+                    ).toMap()).takeLast(34)
+                    current.copy(
+                        status = newStatus.name,
+                        adminNote = adminNote.trim().take(500),
+                        letterNumber = finalLetterNumber.take(80),
+                        applicantName = updatedApplicantName.trim().ifBlank { current.applicantName }.take(120),
+                        applicantWhatsapp = updatedWhatsapp.trim().ifBlank { current.applicantWhatsapp }.take(30),
+                        nik = updatedNik.trim().take(20),
+                        lingkungan = updatedLingkungan.trim().take(40),
+                        rw = cleanRw,
+                        rt = cleanRt,
+                        purpose = updatedPurpose.trim().take(300),
+                        formData = cleanedForm,
+                        statusHistory = nextHistory,
+                        updatedAt = now,
+                    )
+                }
                 _toast.tryEmit("Pengajuan berhasil diperbarui.")
                 onDone()
             }.onFailure { err ->
@@ -434,6 +811,12 @@ class MainSessionViewModel(
         if (!isAdmin && !isFrontOffice && !isSupervisor) return
         viewModelScope.launch {
             repository.incrementPrintCount(submissionId)
+                .onSuccess {
+                    val now = Timestamp.now()
+                    patchExtraSubmission(submissionId) { current ->
+                        current.copy(printCount = current.printCount + 1L, lastPrintedAt = now, updatedAt = now)
+                    }
+                }
                 .onFailure { err ->
                     _toast.tryEmit(friendlyErrorMessage(err, "Gagal mencatat riwayat cetak."))
                 }
@@ -442,11 +825,15 @@ class MainSessionViewModel(
 
     fun deleteSubmission(submissionId: String, onDone: () -> Unit) {
         if (!isAdmin) return
+        val knownSlots = (submissionsState.value as? UiState.Success)?.data
+            ?.firstOrNull { it.id == submissionId }
+            ?.attachmentSlots
         viewModelScope.launch {
             _busy.value = true
-            val res = repository.deleteSubmission(submissionId)
+            val res = repository.deleteSubmission(submissionId, knownSlots)
             _busy.value = false
             res.onSuccess {
+                _extraSubmissions.update { list -> list.filterNot { it.id == submissionId } }
                 _toast.tryEmit("Pengajuan dihapus.")
                 onDone()
             }.onFailure { err ->
@@ -461,7 +848,26 @@ class MainSessionViewModel(
             _busy.value = true
             val res = repository.saveCitizen(record)
             _busy.value = false
-            res.onSuccess {
+            res.onSuccess { savedId ->
+                val normRw = OfficialsCatalog.normalizeTerritoryCode(record.rw)
+                    .ifBlank { record.rw.trim() }
+                    .ifBlank { "001" }
+                    .take(10)
+                val normRt = OfficialsCatalog.normalizeTerritoryCode(record.rt)
+                    .ifBlank { record.rt.trim() }
+                    .ifBlank { "001" }
+                    .take(10)
+                patchExtraCitizen(savedId) {
+                    record.copy(
+                        id = savedId,
+                        nik = record.nik.trim().take(20),
+                        fullName = record.fullName.trim().take(120),
+                        rw = normRw,
+                        rt = normRt,
+                        updatedAt = Timestamp.now(),
+                    )
+                }
+                refreshDashboardCounts()
                 _toast.tryEmit("Data warga berhasil disimpan.")
                 onDone()
             }.onFailure { err ->
@@ -477,26 +883,43 @@ class MainSessionViewModel(
             _toast.tryEmit("NIK pemohon belum lengkap untuk disimpan ke Database Warga.")
             return
         }
-        val existing = (citizensState.value as? UiState.Success)?.data?.firstOrNull { it.nik == nik }
-        val record = CitizenRecord(
-            id = existing?.id.orEmpty(),
-            nik = nik,
-            kkNumber = sub.field("no_kk").ifBlank { existing?.kkNumber.orEmpty() },
-            fullName = sub.applicantName,
-            birthPlace = sub.field("tempat_lahir").ifBlank { existing?.birthPlace.orEmpty() },
-            birthDate = sub.field("tanggal_lahir").ifBlank { existing?.birthDate.orEmpty() },
-            gender = sub.field("jenis_kelamin").ifBlank { existing?.gender ?: "Laki-laki" },
-            religion = sub.field("agama").ifBlank { existing?.religion ?: "Islam" },
-            maritalStatus = sub.field("status_perkawinan").ifBlank { existing?.maritalStatus ?: "Kawin" },
-            occupation = sub.field("pekerjaan").ifBlank { existing?.occupation.orEmpty() },
-            phone = sub.applicantWhatsapp.ifBlank { existing?.phone.orEmpty() },
-            lingkungan = sub.lingkungan.ifBlank { existing?.lingkungan ?: "Cimenyan I" },
-            rw = sub.rw.ifBlank { existing?.rw ?: "001" },
-            rt = sub.rt.ifBlank { existing?.rt ?: "001" },
-            addressDetail = sub.field("alamat_detail").ifBlank { existing?.addressDetail.orEmpty() },
-            notes = "Disinkronkan dari pengajuan ${sub.trackingCode}",
-        )
-        saveCitizen(record)
+        viewModelScope.launch {
+            _busy.value = true
+            val lookup = repository.findCitizenByNik(nik)
+            if (lookup.isFailure) {
+                _busy.value = false
+                _toast.tryEmit(friendlyErrorMessage(lookup.exceptionOrNull()!!, "Gagal memeriksa NIK di Database Warga."))
+                return@launch
+            }
+            val existing = lookup.getOrNull()
+            val record = CitizenRecord(
+                id = existing?.id.orEmpty(),
+                nik = nik,
+                kkNumber = sub.field("no_kk").ifBlank { existing?.kkNumber.orEmpty() },
+                fullName = sub.applicantName,
+                birthPlace = sub.field("tempat_lahir").ifBlank { existing?.birthPlace.orEmpty() },
+                birthDate = sub.field("tanggal_lahir").ifBlank { existing?.birthDate.orEmpty() },
+                gender = sub.field("jenis_kelamin").ifBlank { existing?.gender ?: "Laki-laki" },
+                religion = sub.field("agama").ifBlank { existing?.religion ?: "Islam" },
+                maritalStatus = sub.field("status_perkawinan").ifBlank { existing?.maritalStatus ?: "Kawin" },
+                occupation = sub.field("pekerjaan").ifBlank { existing?.occupation.orEmpty() },
+                phone = sub.applicantWhatsapp.ifBlank { existing?.phone.orEmpty() },
+                lingkungan = sub.lingkungan.ifBlank { existing?.lingkungan ?: "Cimenyan I" },
+                rw = sub.rw.ifBlank { existing?.rw ?: "001" },
+                rt = sub.rt.ifBlank { existing?.rt ?: "001" },
+                addressDetail = sub.field("alamat_detail").ifBlank { existing?.addressDetail.orEmpty() },
+                notes = "Disinkronkan dari pengajuan ${sub.trackingCode}",
+            )
+            val res = repository.saveCitizen(record)
+            _busy.value = false
+            res.onSuccess { savedId ->
+                patchExtraCitizen(savedId) { record.copy(id = savedId, updatedAt = Timestamp.now()) }
+                refreshDashboardCounts()
+                _toast.tryEmit("Data warga berhasil disimpan.")
+            }.onFailure { err ->
+                _toast.tryEmit(friendlyErrorMessage(err, "Gagal menyimpan data warga."))
+            }
+        }
     }
 
     fun deleteCitizen(citizenId: String) {
@@ -505,8 +928,13 @@ class MainSessionViewModel(
             _busy.value = true
             val res = repository.deleteCitizen(citizenId)
             _busy.value = false
-            res.onSuccess { _toast.tryEmit("Data warga dihapus.") }
-                .onFailure { err -> _toast.tryEmit(friendlyErrorMessage(err, "Gagal menghapus data warga.")) }
+            res.onSuccess {
+                _extraCitizens.update { list -> list.filterNot { it.id == citizenId } }
+                refreshDashboardCounts()
+                _toast.tryEmit("Data warga dihapus.")
+            }.onFailure { err ->
+                _toast.tryEmit(friendlyErrorMessage(err, "Gagal menghapus data warga."))
+            }
         }
     }
 
@@ -528,6 +956,13 @@ class MainSessionViewModel(
             val res = repository.setUserAccessRole(target, targetRole)
             _busy.value = false
             res.onSuccess {
+                val resolvedRoleKey = when (targetRole) {
+                    AppRole.ADMIN -> AppRole.ADMIN.key
+                    AppRole.SUPERVISOR -> AppRole.SUPERVISOR.key
+                    AppRole.FRONT_OFFICE -> AppRole.FRONT_OFFICE.key
+                    else -> AppRole.WARGA.key
+                }
+                patchExtraUserRole(target.userId, resolvedRoleKey)
                 val msg = when (targetRole) {
                     AppRole.ADMIN -> "Akses Operator Admin diberikan kepada ${target.displayName}."
                     AppRole.SUPERVISOR -> "Akses Supervisor diberikan kepada ${target.displayName}."
@@ -581,6 +1016,34 @@ class MainSessionViewModel(
             val res = repository.verifySubmissionAsRt(submission, staff, approve, note, statementAccepted)
             _busy.value = false
             res.onSuccess {
+                val now = Timestamp.now()
+                val actorLabel = "${staff.name} (${staff.jabatan})".take(120)
+                val trimmedNote = note.trim().take(400)
+                val nextStatus = if (approve) SubmissionStatus.MENUNGGU_RW else SubmissionStatus.DITOLAK
+                val historyNote = when {
+                    approve && trimmedNote.isNotBlank() -> "Diverifikasi ${staff.jabatan}. Catatan: $trimmedNote"
+                    approve -> "Diverifikasi dan diteruskan ke Ketua RW oleh ${staff.jabatan}."
+                    else -> "Ditolak oleh ${staff.jabatan}. Alasan: $trimmedNote"
+                }
+                patchExtraSubmission(submission.id) { current ->
+                    current.copy(
+                        status = nextStatus.name,
+                        rtVerified = approve,
+                        rtVerifiedBy = actorLabel,
+                        rtVerifiedAt = now,
+                        rtNote = trimmedNote,
+                        rtStatementAccepted = if (approve) true else current.rtStatementAccepted,
+                        adminNote = if (approve) current.adminNote else "[${staff.jabatan}] $trimmedNote".take(500),
+                        statusHistory = (current.statusHistory + StatusHistoryEntry(
+                            status = nextStatus.name,
+                            note = historyNote.take(300),
+                            actorName = actorLabel,
+                            actorRole = "rt",
+                            timestampMillis = System.currentTimeMillis(),
+                        ).toMap()).takeLast(38),
+                        updatedAt = now,
+                    )
+                }
                 _toast.tryEmit(
                     if (approve) "Berkas diverifikasi dan diteruskan ke Ketua RW."
                     else "Pengajuan ditolak dan catatan dikirim ke pemohon."
@@ -605,6 +1068,34 @@ class MainSessionViewModel(
             val res = repository.verifySubmissionAsRw(submission, staff, approve, note, statementAccepted)
             _busy.value = false
             res.onSuccess {
+                val now = Timestamp.now()
+                val actorLabel = "${staff.name} (${staff.jabatan})".take(120)
+                val trimmedNote = note.trim().take(400)
+                val nextStatus = if (approve) SubmissionStatus.MENUNGGU else SubmissionStatus.DITOLAK
+                val historyNote = when {
+                    approve && trimmedNote.isNotBlank() -> "Diverifikasi ${staff.jabatan}. Catatan: $trimmedNote"
+                    approve -> "Diverifikasi dan diteruskan ke Front Office / Admin Kelurahan oleh ${staff.jabatan}."
+                    else -> "Ditolak oleh ${staff.jabatan}. Alasan: $trimmedNote"
+                }
+                patchExtraSubmission(submission.id) { current ->
+                    current.copy(
+                        status = nextStatus.name,
+                        rwVerified = approve,
+                        rwVerifiedBy = actorLabel,
+                        rwVerifiedAt = now,
+                        rwNote = trimmedNote,
+                        rwStatementAccepted = if (approve) true else current.rwStatementAccepted,
+                        adminNote = if (approve) current.adminNote else "[${staff.jabatan}] $trimmedNote".take(500),
+                        statusHistory = (current.statusHistory + StatusHistoryEntry(
+                            status = nextStatus.name,
+                            note = historyNote.take(300),
+                            actorName = actorLabel,
+                            actorRole = "rw",
+                            timestampMillis = System.currentTimeMillis(),
+                        ).toMap()).takeLast(38),
+                        updatedAt = now,
+                    )
+                }
                 _toast.tryEmit(
                     if (approve) "Berkas diverifikasi dan diteruskan ke Front Office / Admin Kelurahan."
                     else "Pengajuan ditolak dan catatan dikirim ke pemohon."
@@ -628,6 +1119,38 @@ class MainSessionViewModel(
             val res = repository.bypassSubmissionVerificationAsAdmin(submission, actor, reason)
             _busy.value = false
             res.onSuccess {
+                val now = Timestamp.now()
+                val cleanActor = actor.trim().ifBlank { "Admin Kelurahan" }.take(100)
+                val trimmedReason = reason.trim().take(400)
+                val bypassLabel = "Bypass Admin ($cleanActor)".take(120)
+                val stageLabel = if (!submission.rtVerified) "RT & RW" else "RW"
+                patchExtraSubmission(submission.id) { current ->
+                    current.copy(
+                        status = SubmissionStatus.MENUNGGU.name,
+                        rtVerified = true,
+                        rtVerifiedBy = if (!current.rtVerified) bypassLabel else current.rtVerifiedBy,
+                        rtVerifiedAt = if (!current.rtVerified) now else current.rtVerifiedAt,
+                        rtNote = if (!current.rtVerified) "Dibantu verifikasi oleh Admin: $trimmedReason".take(400) else current.rtNote,
+                        rtStatementAccepted = true,
+                        rwVerified = true,
+                        rwVerifiedBy = bypassLabel,
+                        rwVerifiedAt = now,
+                        rwNote = "Dibantu verifikasi oleh Admin: $trimmedReason".take(400),
+                        rwStatementAccepted = true,
+                        bypassedByAdmin = true,
+                        bypassReason = trimmedReason,
+                        bypassedBy = cleanActor,
+                        bypassedAt = now,
+                        statusHistory = (current.statusHistory + StatusHistoryEntry(
+                            status = SubmissionStatus.MENUNGGU.name,
+                            note = "Verifikasi $stageLabel dibantu (bypass) oleh Admin Kelurahan. Alasan: $trimmedReason".take(300),
+                            actorName = cleanActor,
+                            actorRole = "admin",
+                            timestampMillis = System.currentTimeMillis(),
+                        ).toMap()).takeLast(38),
+                        updatedAt = now,
+                    )
+                }
                 _toast.tryEmit("Bypass verifikasi RT/RW berhasil. Permohonan siap diproses Front Office / Admin.")
                 onDone()
             }.onFailure { err ->
@@ -673,6 +1196,12 @@ class MainSessionViewModel(
             val res = repository.assignOfficialToUser(official, targetUser, previousStaffUid)
             _busy.value = false
             res.onSuccess {
+                val normRole = if (official.role.equals("rw", ignoreCase = true)) "rw" else "rt"
+                if (!previousStaffUid.isNullOrBlank() && previousStaffUid != targetUser.userId) {
+                    patchExtraUserRole(previousStaffUid, AppRole.WARGA.key)
+                }
+                patchExtraUserRole(targetUser.userId, normRole)
+                refreshDashboardCounts()
                 _toast.tryEmit("Akun ${targetUser.email} ditautkan ke ${official.jabatan}.")
                 onDone()
             }.onFailure { err ->
@@ -688,6 +1217,8 @@ class MainSessionViewModel(
             val res = repository.revokeStaffRole(staff)
             _busy.value = false
             res.onSuccess {
+                patchExtraUserRole(staff.userId, AppRole.WARGA.key)
+                refreshDashboardCounts()
                 _toast.tryEmit("Akses ${staff.jabatan} dicabut dari ${staff.email}.")
                 onDone()
             }.onFailure { err ->
@@ -732,6 +1263,10 @@ class MainSessionViewModel(
             val res = repository.resetOfficialAccessAndPassword(official, linkedStaff, newUsername, newPassword)
             _busy.value = false
             res.onSuccess {
+                if (linkedStaff != null) {
+                    patchExtraUserRole(linkedStaff.userId, AppRole.WARGA.key)
+                }
+                refreshDashboardCounts()
                 _toast.tryEmit("Akses ${official.jabatan} direset & sandi baru siap digunakan.")
                 onDone()
             }.onFailure { err ->
@@ -772,5 +1307,6 @@ class MainSessionViewModel(
     private companion object {
         const val TAG = "MainSessionVM"
         const val STOP_TIMEOUT = 5000L
+        const val MAX_SEEN_STATUSES = 200
     }
 }

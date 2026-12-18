@@ -65,6 +65,7 @@ import com.example.data.model.OfficeSettings
 import com.example.data.model.StaffRole
 import com.example.data.model.UserProfile
 import com.example.ui.components.LanteraDropdown
+import com.example.ui.components.LoadMoreListFooter
 import com.example.ui.theme.LanteraTheme
 import com.example.util.NotificationHelper
 
@@ -86,6 +87,9 @@ fun AdminSettingsScreen(
     onOpenOfficials: () -> Unit,
     onOpenExportExcel: () -> Unit,
     onSignOut: () -> Unit,
+    hasMoreUsers: Boolean = false,
+    isLoadingMoreUsers: Boolean = false,
+    onLoadMoreUsers: () -> Unit = {},
 ) {
     val context = LocalContext.current
     var hasNotifPerm by remember { mutableStateOf(NotificationHelper.hasNotificationPermission(context)) }
@@ -382,6 +386,12 @@ fun AdminSettingsScreen(
                                 }
                             }
                         }
+                        LoadMoreListFooter(
+                            hasMore = hasMoreUsers,
+                            isLoadingMore = isLoadingMoreUsers,
+                            onLoadMore = onLoadMoreUsers,
+                            testTag = "admin_settings_users_load_more",
+                        )
                     }
                 }
             }

@@ -46,6 +46,7 @@ import com.example.ui.citizen.SubmissionSummaryCard
 import com.example.ui.components.EmptyStateCard
 import com.example.ui.components.ErrorStateCard
 import com.example.ui.components.LanteraDropdown
+import com.example.ui.components.LoadMoreListFooter
 
 private enum class FoSourceFilter(val label: String) {
     ALL("Semua"),
@@ -61,6 +62,9 @@ fun AdminRequestsScreen(
     onOpenExportExcel: () -> Unit,
     viewerRole: AppRole = AppRole.ADMIN,
     onOpenNewSubmission: () -> Unit = {},
+    hasMore: Boolean = false,
+    isLoadingMore: Boolean = false,
+    onLoadMore: () -> Unit = {},
 ) {
     val isFrontOffice = viewerRole == AppRole.FRONT_OFFICE
     val isSupervisor = viewerRole == AppRole.SUPERVISOR
@@ -232,7 +236,10 @@ fun AdminRequestsScreen(
                     }
                 }
                 if (filtered.isEmpty()) {
-                    Box(Modifier.fillMaxWidth().widthIn(max = 760.dp).padding(16.dp)) {
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                        modifier = Modifier.fillMaxWidth().widthIn(max = 760.dp).padding(16.dp),
+                    ) {
                         EmptyStateCard(
                             title = "Belum ada permohonan sesuai filter",
                             subtitle = when {
@@ -241,6 +248,14 @@ fun AdminRequestsScreen(
                                 else -> "Ubah kata kunci pencarian atau reset filter untuk melihat data lainnya."
                             },
                         )
+                        if (submissionsState.data.isNotEmpty()) {
+                            LoadMoreListFooter(
+                                hasMore = hasMore,
+                                isLoadingMore = isLoadingMore,
+                                onLoadMore = onLoadMore,
+                                testTag = "admin_requests_load_more",
+                            )
+                        }
                     }
                 } else {
                     LazyColumn(
@@ -252,6 +267,18 @@ fun AdminRequestsScreen(
                         items(filtered, key = { it.id }) { sub ->
                             Box(Modifier.fillMaxWidth().widthIn(max = 760.dp)) {
                                 SubmissionSummaryCard(sub = sub, showApplicant = true, onClick = { onSelectSubmission(sub) })
+                            }
+                        }
+                        if (hasMore || isLoadingMore) {
+                            item(key = "load_more_footer") {
+                                Box(Modifier.fillMaxWidth().widthIn(max = 760.dp)) {
+                                    LoadMoreListFooter(
+                                        hasMore = hasMore,
+                                        isLoadingMore = isLoadingMore,
+                                        onLoadMore = onLoadMore,
+                                        testTag = "admin_requests_load_more",
+                                    )
+                                }
                             }
                         }
                     }

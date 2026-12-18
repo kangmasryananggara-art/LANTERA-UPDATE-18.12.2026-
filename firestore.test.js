@@ -59,6 +59,7 @@ function validSubmissionPayload(uid, overrides = {}) {
       },
     ],
     status: "MENUNGGU_RT",
+    createdByRole: "warga",
     statementAccepted: true,
     printCount: 0,
     rtVerified: false,
@@ -129,8 +130,17 @@ test("Warga submits at MENUNGGU_RT, cannot bypass RT/RW, cannot self-assign staf
   const dbA = testEnv.authenticatedContext(WARGA_A, { email: "a@gmail.com", email_verified: true }).firestore();
   const dbB = testEnv.authenticatedContext(WARGA_B, { email: "b@gmail.com", email_verified: true }).firestore();
 
-  await assertSucceeds(dbA.collection("submissions").doc("sub_1").set(validSubmissionPayload(WARGA_A)));
-  await assertSucceeds(dbA.collection("submissions").where("userId", "==", WARGA_A).get());
+  await assertSucceeds(dbA.collection("submissions").doc("sub_1").set(
+    validSubmissionPayload(WARGA_A, { attachmentSlots: ["ktp", "pengantar_rtrw"] })
+  ));
+  await assertSucceeds(
+    dbA.collection("submissions")
+      .where("userId", "==", WARGA_A)
+      .where("createdByRole", "==", "warga")
+      .orderBy("createdAt", "desc")
+      .limit(25)
+      .get()
+  );
   await assertFails(dbA.collection("submissions").get());
   await assertFails(dbB.collection("submissions").doc("sub_1").get());
   await assertFails(dbA.collection("officials").get());
@@ -172,7 +182,15 @@ test("RT/RW strict territory isolation, RW waits for RT, statement required, no 
   const rwOther = testEnv.authenticatedContext(RW_02, { email: "rw02@gmail.com", email_verified: true }).firestore();
 
   // RT own can query & read submission + attachment; other RT cannot
-  await assertSucceeds(rtOwn.collection("submissions").where("rw", "==", "001").where("rt", "==", "002").get());
+  await assertSucceeds(
+    rtOwn.collection("submissions")
+      .where("rw", "==", "001")
+      .where("rt", "==", "002")
+      .where("createdByRole", "==", "warga")
+      .orderBy("createdAt", "desc")
+      .limit(25)
+      .get()
+  );
   await assertSucceeds(rtOwn.collection("submissions").doc("sub_1").collection("attachments").get());
   await assertFails(rtOwn.collection("submissions").get());
   await assertFails(rtOther.collection("submissions").doc("sub_1").get());
@@ -181,7 +199,14 @@ test("RT/RW strict territory isolation, RW waits for RT, statement required, no 
 
   // RW cannot read sub_1 before RT verifies it
   await assertFails(rwOwn.collection("submissions").doc("sub_1").get());
-  await assertSucceeds(rwOwn.collection("submissions").where("rw", "==", "001").where("rtVerified", "==", true).get());
+  await assertSucceeds(
+    rwOwn.collection("submissions")
+      .where("rw", "==", "001")
+      .where("rtVerified", "==", true)
+      .orderBy("createdAt", "desc")
+      .limit(25)
+      .get()
+  );
 
   // RT cannot approve without rtStatementAccepted
   await assertFails(rtOwn.collection("submissions").doc("sub_1").update({
@@ -345,6 +370,7 @@ test("Legacy MENUNGGU submissions remain processable by admin without bypass and
   delete legacyDoc.rtStatementAccepted;
   delete legacyDoc.rwStatementAccepted;
   delete legacyDoc.bypassedByAdmin;
+  delete legacyDoc.createdByRole;
 
   await testEnv.withSecurityRulesDisabled(async (ctx) => {
     await ctx.firestore().collection("submissions").doc("sub_legacy").set(legacyDoc);
@@ -449,7 +475,8 @@ test("Only primary admin can manage Front Office grants and delegated admin cann
   await assertSucceeds(foDb.collection("frontOffices").doc(FRONT_OFFICE_UID).get());
   await assertFails(foDb.collection("frontOffices").get());
   await assertFails(foDb.collection("frontOffices").doc(FRONT_OFFICE_UID).delete());
-  await assertSucceeds(delegatedDb.collection("frontOffices").get());
+  await assertFails(delegatedDb.collection("frontOffices").get());
+  await assertSucceeds(primaryDb.collection("frontOffices").get());
 
   // Delegated admin cannot revoke grant or demote Front Office display role
   await assertFails(delegatedDb.collection("frontOffices").doc(FRONT_OFFICE_UID).delete());
@@ -594,7 +621,12 @@ test("Front Office sees, verifies, and prints only RT+RW-verified submissions; c
 
   // Can query filtered RT+RW-verified submissions & read doc + attachments
   await assertSucceeds(
-    foDb.collection("submissions").where("rtVerified", "==", true).where("rwVerified", "==", true).get()
+    foDb.collection("submissions")
+      .where("rtVerified", "==", true)
+      .where("rwVerified", "==", true)
+      .orderBy("createdAt", "desc")
+      .limit(25)
+      .get()
   );
   await assertSucceeds(foDb.collection("submissions").doc("sub_ready").get());
   await assertSucceeds(foDb.collection("submissions").doc("sub_ready").collection("attachments").get());
@@ -696,11 +728,12 @@ test("Only primary admin can manage Supervisor grants atomically and delegated a
   });
   await assertSucceeds(batch.commit());
 
-  // Supervisor can read own grant doc, cannot list all or self-revoke; delegated admin can list but not revoke/demote
+  // Supervisor can read own grant doc, cannot list all or self-revoke; only primary admin can list/revoke
   await assertSucceeds(supDb.collection("supervisors").doc(SUPERVISOR_UID).get());
   await assertFails(supDb.collection("supervisors").get());
   await assertFails(supDb.collection("supervisors").doc(SUPERVISOR_UID).delete());
-  await assertSucceeds(delegatedDb.collection("supervisors").get());
+  await assertFails(delegatedDb.collection("supervisors").get());
+  await assertSucceeds(primaryDb.collection("supervisors").get());
   await assertFails(delegatedDb.collection("supervisors").doc(SUPERVISOR_UID).delete());
   await assertFails(delegatedDb.collection("users").doc(SUPERVISOR_UID).update({
     role: "warga", updatedAt: new Date(Date.now() - 500),
@@ -897,7 +930,13 @@ test("Front Office creates submissions awaiting Supervisor; Supervisor approves/
   }));
 
   // Creator FO can query own & list unfiltered attachments; another FO cannot
-  await assertSucceeds(foDb.collection("submissions").where("userId", "==", FRONT_OFFICE_UID).get());
+  await assertSucceeds(
+    foDb.collection("submissions")
+      .where("userId", "==", FRONT_OFFICE_UID)
+      .orderBy("createdAt", "desc")
+      .limit(25)
+      .get()
+  );
   await assertSucceeds(foDb.collection("submissions").doc("sub_fo").collection("attachments").get());
   await assertFails(fo2Db.collection("submissions").doc("sub_fo").get());
   await assertFails(fo2Db.collection("submissions").doc("sub_fo").collection("attachments").get());
@@ -936,7 +975,13 @@ test("Front Office creates submissions awaiting Supervisor; Supervisor approves/
   await assertFails(supDb.collection("submissions").doc("sub_fo").collection("attachments").doc("ktp").delete());
 
   // Supervisor CAN query FO submissions, get doc, list unfiltered attachments
-  await assertSucceeds(supDb.collection("submissions").where("createdByRole", "==", "front_office").get());
+  await assertSucceeds(
+    supDb.collection("submissions")
+      .where("createdByRole", "==", "front_office")
+      .orderBy("createdAt", "desc")
+      .limit(25)
+      .get()
+  );
   await assertSucceeds(supDb.collection("submissions").doc("sub_fo").get());
   await assertSucceeds(supDb.collection("submissions").doc("sub_fo").collection("attachments").get());
 
@@ -1016,3 +1061,401 @@ test("Front Office creates submissions awaiting Supervisor; Supervisor approves/
   }));
   await assertSucceeds(adminDb.collection("submissions").doc("sub_fo").delete());
 });
+
+test("Atomic WriteBatch creates submission and attachments together; rejects unlisted slotId or non-initial status", async () => {
+  const dbA = testEnv.authenticatedContext(WARGA_A, { email: "a@gmail.com", email_verified: true }).firestore();
+  const now = new Date(Date.now() - 1000);
+  const att = (slotId) => ({
+    userId: WARGA_A,
+    slotId,
+    label: slotId.toUpperCase(),
+    mimeType: "image/jpeg",
+    base64Data: "0123456789abcdef0123",
+    createdAt: now,
+  });
+
+  // Valid atomic batch succeeds
+  const okBatch = dbA.batch();
+  const subRef = dbA.collection("submissions").doc("sub_batch_ok");
+  okBatch.set(subRef, validSubmissionPayload(WARGA_A, { attachmentSlots: ["ktp", "kk"] }));
+  okBatch.set(subRef.collection("attachments").doc("ktp"), att("ktp"));
+  okBatch.set(subRef.collection("attachments").doc("kk"), att("kk"));
+  await assertSucceeds(okBatch.commit());
+
+  // Unlisted slotId rejected even if slot name is globally valid
+  const unlistedBatch = dbA.batch();
+  const subRef2 = dbA.collection("submissions").doc("sub_batch_bad");
+  unlistedBatch.set(subRef2, validSubmissionPayload(WARGA_A, { attachmentSlots: ["ktp"] }));
+  unlistedBatch.set(subRef2.collection("attachments").doc("kk"), att("kk"));
+  await assertFails(unlistedBatch.commit());
+
+  // Uploading attachment after submission moved out of initial status fails
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().collection("submissions").doc("sub_moved").set(
+      validSubmissionPayload(WARGA_A, { status: "DIPROSES", attachmentSlots: ["ktp", "kk"] })
+    );
+  });
+  await assertFails(
+    dbA.collection("submissions").doc("sub_moved").collection("attachments").doc("kk").set(att("kk"))
+  );
+});
+
+test("RT cannot list or get Front Office submissions; RW and Admin cannot bypass FO submissions", async () => {
+  await seedStaffRoles();
+  const now = new Date(Date.now() - 2000);
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    await db.collection("submissions").doc("sub_fo_rt").set(validSubmissionPayload(FRONT_OFFICE_UID, {
+      status: "MENUNGGU_SUPERVISOR",
+      createdByRole: "front_office",
+      createdByName: "Petugas FO",
+      rw: "001",
+      rt: "002",
+    }));
+  });
+
+  const rtDb = testEnv.authenticatedContext(RT_01_02, { email: "rt12@gmail.com", email_verified: true }).firestore();
+  const rwDb = testEnv.authenticatedContext(RW_01, { email: "rw01@gmail.com", email_verified: true }).firestore();
+  const adminDb = testEnv.authenticatedContext(ADMIN_UID, { email: ADMIN_EMAIL, email_verified: true }).firestore();
+
+  // RT list without createdByRole == 'warga' is rejected
+  await assertFails(rtDb.collection("submissions").where("rw", "==", "001").where("rt", "==", "002").get());
+  await assertFails(rtDb.collection("submissions").doc("sub_fo_rt").get());
+
+  // RW cannot read/update FO submission even if status were tampered
+  await assertFails(rwDb.collection("submissions").doc("sub_fo_rt").get());
+  await assertFails(rwDb.collection("submissions").doc("sub_fo_rt").update({
+    status: "MENUNGGU", rwVerified: true, rwStatementAccepted: true, updatedAt: now,
+  }));
+
+  // Admin cannot bypass FO submission into RT/RW-verified citizen path
+  await assertFails(adminDb.collection("submissions").doc("sub_fo_rt").update({
+    status: "MENUNGGU",
+    rtVerified: true, rtVerifiedBy: "Bypass Admin", rtVerifiedAt: now, rtStatementAccepted: true,
+    rwVerified: true, rwVerifiedBy: "Bypass Admin", rwVerifiedAt: now, rwStatementAccepted: true,
+    bypassedByAdmin: true, bypassReason: "Coba bypass FO", bypassedBy: "Admin", bypassedAt: now,
+    updatedAt: now,
+  }));
+});
+
+test("Demoted Front Office loses access to prior FO submissions while keeping own warga submissions", async () => {
+  const now = new Date(Date.now() - 2000);
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    // Note: FRONT_OFFICE_UID intentionally has NO /frontOffices/ grant (demoted)
+    await db.collection("submissions").doc("sub_old_fo").set(validSubmissionPayload(FRONT_OFFICE_UID, {
+      status: "MENUNGGU_SUPERVISOR",
+      createdByRole: "front_office",
+      createdByName: "Eks FO",
+      attachmentSlots: ["ktp", "kk"],
+    }));
+    await db.collection("submissions").doc("sub_old_fo").collection("attachments").doc("ktp").set({
+      userId: FRONT_OFFICE_UID, slotId: "ktp", label: "KTP", mimeType: "image/jpeg",
+      base64Data: "0123456789abcdef0123", createdAt: now,
+    });
+    await db.collection("submissions").doc("sub_own_warga").set(validSubmissionPayload(FRONT_OFFICE_UID, {
+      createdByRole: "warga",
+    }));
+  });
+
+  const demotedDb = testEnv.authenticatedContext(FRONT_OFFICE_UID, { email: "fo@gmail.com", email_verified: true }).firestore();
+
+  await assertFails(demotedDb.collection("submissions").doc("sub_old_fo").get());
+  await assertFails(demotedDb.collection("submissions").doc("sub_old_fo").collection("attachments").doc("ktp").get());
+  await assertFails(demotedDb.collection("submissions").doc("sub_old_fo").collection("attachments").get());
+  await assertFails(demotedDb.collection("submissions").doc("sub_old_fo").collection("attachments").doc("kk").set({
+    userId: FRONT_OFFICE_UID, slotId: "kk", label: "KK", mimeType: "image/jpeg",
+    base64Data: "0123456789abcdef0123", createdAt: now,
+  }));
+  await assertFails(demotedDb.collection("submissions").where("userId", "==", FRONT_OFFICE_UID).get());
+
+  // Own warga submission remains readable and listable
+  await assertSucceeds(demotedDb.collection("submissions").doc("sub_own_warga").get());
+  await assertSucceeds(
+    demotedDb.collection("submissions")
+      .where("userId", "==", FRONT_OFFICE_UID)
+      .where("createdByRole", "==", "warga")
+      .orderBy("createdAt", "desc")
+      .limit(25)
+      .get()
+  );
+});
+
+test("Users email spoofing on create, non-admin users list, and settings list are rejected", async () => {
+  const now = new Date(Date.now() - 1000);
+  const dbA = testEnv.authenticatedContext(WARGA_A, { email: "alice@gmail.com", email_verified: true }).firestore();
+  const primaryDb = testEnv.authenticatedContext(ADMIN_UID, { email: ADMIN_EMAIL, email_verified: true }).firestore();
+
+  // Spoofed email on create rejected
+  await assertFails(dbA.collection("users").doc(WARGA_A).set({
+    userId: WARGA_A, email: "spoofed@gmail.com", displayName: "Alice",
+    role: "warga", createdAt: now, updatedAt: now,
+  }));
+  // Matching email (case-insensitive) succeeds
+  await assertSucceeds(dbA.collection("users").doc(WARGA_A).set({
+    userId: WARGA_A, email: "Alice@Gmail.com", displayName: "Alice",
+    role: "warga", createdAt: now, updatedAt: now,
+  }));
+
+  // Non-admin cannot list users even filtered by own userId
+  await assertFails(dbA.collection("users").where("userId", "==", WARGA_A).get());
+  await assertSucceeds(primaryDb.collection("users").orderBy("displayName").limit(25).get());
+
+  // settings list is rejected even for primary admin; get('office') succeeds
+  await assertFails(primaryDb.collection("settings").get());
+  await assertSucceeds(dbA.collection("settings").doc("office").get());
+});
+
+test("Role grants enforce mutual exclusivity with staffRoles and each other unless removed in same batch", async () => {
+  await seedStaffRoles();
+  const now = new Date(Date.now() - 1000);
+  const primaryDb = testEnv.authenticatedContext(ADMIN_UID, { email: ADMIN_EMAIL, email_verified: true }).firestore();
+
+  const grantFor = (uid, email) => ({
+    userId: uid, email, displayName: "User", addedBy: ADMIN_UID, createdAt: now,
+  });
+
+  // Cannot grant frontOffices/supervisors/admins to user with active staffRoles
+  await assertFails(primaryDb.collection("frontOffices").doc(RT_01_02).set(grantFor(RT_01_02, "rt12@gmail.com")));
+  await assertFails(primaryDb.collection("supervisors").doc(RT_01_02).set(grantFor(RT_01_02, "rt12@gmail.com")));
+  await assertFails(primaryDb.collection("admins").doc(RT_01_02).set(grantFor(RT_01_02, "rt12@gmail.com")));
+
+  // Succeeds when deleting staffRoles in the same atomic batch
+  const swapBatch = primaryDb.batch();
+  swapBatch.delete(primaryDb.collection("staffRoles").doc(RT_01_02));
+  swapBatch.set(primaryDb.collection("frontOffices").doc(RT_01_02), grantFor(RT_01_02, "rt12@gmail.com"));
+  await assertSucceeds(swapBatch.commit());
+
+  // Cannot assign staffRoles to a user holding frontOffices grant
+  await assertFails(primaryDb.collection("staffRoles").doc(RT_01_02).set({
+    userId: RT_01_02, email: "rt12@gmail.com", role: "rt", kodeWilayah: "RW01-RT02",
+    lingkungan: "Cimenyan I", rw: "001", rt: "002", name: "YANA",
+    jabatan: "KETUA RT. 02/01", active: true, assignedBy: ADMIN_UID, updatedAt: now,
+  }));
+
+  // Cannot also add supervisors without deleting frontOffices in same batch
+  await assertFails(primaryDb.collection("supervisors").doc(RT_01_02).set(grantFor(RT_01_02, "rt12@gmail.com")));
+});
+
+test("Terminal SELESAI/DITOLAK submissions lock edits for Front Office and Supervisor while reprint and Admin override work", async () => {
+  const now = new Date(Date.now() - 2000);
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    await db.collection("frontOffices").doc(FRONT_OFFICE_UID).set({
+      userId: FRONT_OFFICE_UID, email: "fo@gmail.com", displayName: "FO", addedBy: ADMIN_UID, createdAt: now,
+    });
+    await db.collection("supervisors").doc(SUPERVISOR_UID).set({
+      userId: SUPERVISOR_UID, email: "sup@gmail.com", displayName: "Sup", addedBy: ADMIN_UID, createdAt: now,
+    });
+    await db.collection("submissions").doc("sub_done_warga").set(validSubmissionPayload(WARGA_A, {
+      status: "SELESAI", rtVerified: true, rwVerified: true, printCount: 1,
+    }));
+    await db.collection("submissions").doc("sub_rej_fo").set(validSubmissionPayload(FRONT_OFFICE_UID, {
+      status: "DITOLAK", createdByRole: "front_office",
+    }));
+  });
+
+  const foDb = testEnv.authenticatedContext(FRONT_OFFICE_UID, { email: "fo@gmail.com", email_verified: true }).firestore();
+  const supDb = testEnv.authenticatedContext(SUPERVISOR_UID, { email: "sup@gmail.com", email_verified: true }).firestore();
+  const adminDb = testEnv.authenticatedContext(ADMIN_UID, { email: ADMIN_EMAIL, email_verified: true }).firestore();
+  const t = new Date(Date.now() - 500);
+
+  // FO cannot edit status/notes on SELESAI; CAN reprint
+  await assertFails(foDb.collection("submissions").doc("sub_done_warga").update({
+    adminNote: "Diubah setelah selesai", updatedAt: t,
+  }));
+  await assertFails(foDb.collection("submissions").doc("sub_done_warga").update({
+    status: "DIPROSES", updatedAt: t,
+  }));
+  await assertSucceeds(foDb.collection("submissions").doc("sub_done_warga").update({
+    printCount: 2, lastPrintedAt: t, updatedAt: t,
+  }));
+
+  // Supervisor cannot reopen DITOLAK FO submission
+  await assertFails(supDb.collection("submissions").doc("sub_rej_fo").update({
+    status: "DISETUJUI", updatedAt: t,
+  }));
+
+  // Admin can still override both terminal submissions
+  await assertSucceeds(adminDb.collection("submissions").doc("sub_done_warga").update({
+    adminNote: "Koreksi admin", updatedAt: t,
+  }));
+  await assertSucceeds(adminDb.collection("submissions").doc("sub_rej_fo").update({
+    status: "DIPROSES", adminNote: "Dibuka kembali oleh admin", updatedAt: t,
+  }));
+});
+
+test("Submission create rejects statusHistory.size() > 1 and blocks active RT/RW staff", async () => {
+  await seedStaffRoles();
+  const dbA = testEnv.authenticatedContext(WARGA_A, { email: "a@gmail.com", email_verified: true }).firestore();
+  const rtDb = testEnv.authenticatedContext(RT_01_02, { email: "rt12@gmail.com", email_verified: true }).firestore();
+  const rwDb = testEnv.authenticatedContext(RW_01, { email: "rw01@gmail.com", email_verified: true }).firestore();
+  const base = validSubmissionPayload(WARGA_A);
+
+  await assertFails(dbA.collection("submissions").doc("sub_hist2").set({
+    ...base,
+    statusHistory: [
+      base.statusHistory[0],
+      { status: "MENUNGGU_RT", note: "Extra", actorName: "A", actorRole: "warga", timestampMillis: Date.now() - 1000 },
+    ],
+  }));
+  await assertFails(rtDb.collection("submissions").doc("sub_by_rt").set(validSubmissionPayload(RT_01_02)));
+  await assertFails(rwDb.collection("submissions").doc("sub_by_rw").set(validSubmissionPayload(RW_01)));
+});
+
+test("Admin cannot revert Front Office submission to MENUNGGU_RT or MENUNGGU_RW", async () => {
+  const now = new Date(Date.now() - 2000);
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().collection("submissions").doc("sub_fo_rev").set(validSubmissionPayload(FRONT_OFFICE_UID, {
+      status: "DIPROSES",
+      createdByRole: "front_office",
+      createdByName: "Petugas FO",
+    }));
+  });
+  const adminDb = testEnv.authenticatedContext(ADMIN_UID, { email: ADMIN_EMAIL, email_verified: true }).firestore();
+
+  await assertFails(adminDb.collection("submissions").doc("sub_fo_rev").update({
+    status: "MENUNGGU_RT", updatedAt: now,
+  }));
+  await assertFails(adminDb.collection("submissions").doc("sub_fo_rev").update({
+    status: "MENUNGGU_RW", updatedAt: now,
+  }));
+  await assertSucceeds(adminDb.collection("submissions").doc("sub_fo_rev").update({
+    status: "MENUNGGU_SUPERVISOR", updatedAt: now,
+  }));
+});
+
+test("Warga can submit all 12 letter services (parent-first and atomic batch) with up to 5 attachments", async () => {
+  const dbA = testEnv.authenticatedContext(WARGA_A, { email: "alice@gmail.com", email_verified: true }).firestore();
+  const sampleBase64 = "data_base64_valid_payload_1234567890";
+  const now = new Date(Date.now() - 1000);
+
+  const cases = [
+    { key: "f07", code: "F.07", name: "Pengajuan BPJS / KIS PBI", slots: ["ktp", "kk", "pendukung_1"] },
+    { key: "f09", code: "F.09", name: "Surat Keterangan Kematian", purpose: "Pelaporan Kematian", slots: ["ktp", "ktp_alm", "kk", "pendukung_1"] },
+    { key: "f11", code: "F.11", name: "Domisili Tempat Tinggal", slots: ["ktp", "kk", "pengantar_rtrw", "pendukung_1"] },
+    { key: "f13_pt", code: "F.13", name: "Domisili Lembaga, Yayasan & Perusahaan", domicileSubtype: "Perseroan Terbatas (PT)", nik: "", slots: ["ktp", "ktp_pimpinan", "sk_pendirian", "pengantar_rtrw", "pendukung_1"] },
+    { key: "f13_cv", code: "F.13", name: "Domisili Lembaga, Yayasan & Perusahaan", domicileSubtype: "Persekutuan Commanditer (CV)", nik: "", slots: ["ktp", "ktp_pimpinan", "sk_pendirian", "pengantar_rtrw", "pendukung_1"] },
+    { key: "f19", code: "F.19", name: "Keterangan Belum Menikah", slots: ["ktp", "kk", "pendukung_1"] },
+    { key: "f20", code: "F.20", name: "Keterangan Janda / Duda", slots: ["ktp", "kk", "akta_cerai", "pendukung_1"] },
+    { key: "f22", code: "F.22", name: "SKTM Pendidikan / Sekolah", slots: ["ktp", "kk", "kia", "pendukung_1"] },
+    { key: "f23", code: "F.23", name: "Keterangan Penghasilan", slots: ["ktp", "kk", "bukti_penghasilan", "pendukung_1"] },
+    { key: "f24", code: "F.24", name: "Surat Keterangan Usaha (SKU)", slots: ["ktp", "kk", "kegiatan_usaha", "pendukung_1"] },
+    { key: "f27", code: "F.27", name: "Belum Memiliki Rumah", slots: ["ktp", "kk", "pendukung_1"] },
+    { key: "f28", code: "F.28", name: "Domisili Tempat Usaha", slots: ["ktp", "kk", "kegiatan_usaha", "pengantar_rtrw", "pendukung_1"] },
+    { key: "f38", code: "F.38", name: "Keterangan Belum Bekerja", slots: ["ktp", "kk", "pendukung_1"] },
+  ];
+
+  for (const c of cases) {
+    const overrides = {
+      trackingCode: `LNT-${c.code.replace(".", "")}-2612-1001`,
+      serviceCode: c.code,
+      serviceName: c.name,
+      attachmentSlots: c.slots,
+      ...(c.domicileSubtype ? { domicileSubtype: c.domicileSubtype } : {}),
+      ...(c.nik !== undefined ? { nik: c.nik } : {}),
+      ...(c.purpose ? { purpose: c.purpose } : {}),
+    };
+
+    // 1. Parent-first + batched attachments (matches LanteraRepository.createSubmission)
+    const seqRef = dbA.collection("submissions").doc(`sub_seq_${c.key}`);
+    await assertSucceeds(seqRef.set(validSubmissionPayload(WARGA_A, overrides)));
+    const attBatch = dbA.batch();
+    for (const slotId of c.slots) {
+      attBatch.set(seqRef.collection("attachments").doc(slotId), {
+        userId: WARGA_A,
+        slotId,
+        label: `Lampiran ${slotId}`,
+        mimeType: "image/jpeg",
+        base64Data: sampleBase64,
+        createdAt: now,
+      });
+    }
+    await assertSucceeds(attBatch.commit());
+
+    // 2. Single atomic WriteBatch (parent + all attachments together)
+    const atomicRef = dbA.collection("submissions").doc(`sub_atm_${c.key}`);
+    const fullBatch = dbA.batch();
+    fullBatch.set(atomicRef, validSubmissionPayload(WARGA_A, overrides));
+    for (const slotId of c.slots) {
+      fullBatch.set(atomicRef.collection("attachments").doc(slotId), {
+        userId: WARGA_A,
+        slotId,
+        label: `Lampiran ${slotId}`,
+        mimeType: "image/jpeg",
+        base64Data: sampleBase64,
+        createdAt: now,
+      });
+    }
+    await assertSucceeds(fullBatch.commit());
+  }
+});
+
+test("Blank token email fallback, malformed staffRoles parity, unified RW invite claim, and missing parent guards", async () => {
+  const now = new Date(Date.now() - 2000);
+  const blankEmailUid = "warga_blank_email";
+  const malformedRtUid = "malformed_rt_uid";
+  const rwClaimUid = "rw_claim_user";
+  const invId = inviteHash("RW25", "SandiRw25!");
+  const missingInvId = inviteHash("RW99", "TidakAda");
+
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    await db.collection("staffRoles").doc(malformedRtUid).set({
+      userId: malformedRtUid, email: "m@gmail.com", role: "rt", kodeWilayah: "RW00-RT00",
+      rw: "", rt: "", name: "Malformed", jabatan: "KETUA RT", active: true,
+      assignedBy: ADMIN_UID, updatedAt: now,
+    });
+    await db.collection("officialInvites").doc(invId).set({
+      role: "rw", kodeWilayah: "RW25", lingkungan: "Cimenyan II", rw: "025", rt: "",
+      name: "BUDI SANTOSO", jabatan: "KETUA RW. 25", claimed: false,
+      createdBy: ADMIN_UID, createdAt: now,
+    });
+  });
+
+  // Blank auth token email can create profile with fallback email & submit as warga
+  const blankDb = testEnv.authenticatedContext(blankEmailUid, { email: "", email_verified: false }).firestore();
+  await assertSucceeds(blankDb.collection("users").doc(blankEmailUid).set({
+    userId: blankEmailUid, email: "user@example.com", displayName: "Pengguna",
+    role: "warga", createdAt: now, updatedAt: now,
+  }));
+  await assertSucceeds(blankDb.collection("submissions").doc("sub_blank_email").set(
+    validSubmissionPayload(blankEmailUid, { applicantEmail: "warga@example.com", attachmentSlots: [] })
+  ));
+
+  // Malformed active RT doc (blank rw/rt) matches client checkStaffRole and does not block Warga submission
+  const malformedDb = testEnv.authenticatedContext(malformedRtUid, { email: "m@gmail.com", email_verified: true }).firestore();
+  await assertSucceeds(malformedDb.collection("submissions").doc("sub_malformed_rt").set(
+    validSubmissionPayload(malformedRtUid, { attachmentSlots: [] })
+  ));
+
+  // Unified RW invite claim succeeds without role-tab check
+  const rwClaimDb = testEnv.authenticatedContext(rwClaimUid, { email: "rw25@gmail.com", email_verified: true }).firestore();
+  const claimBatch = rwClaimDb.batch();
+  claimBatch.update(rwClaimDb.collection("officialInvites").doc(invId), {
+    claimed: true, claimedBy: rwClaimUid, claimedAt: now,
+  });
+  claimBatch.set(rwClaimDb.collection("staffRoles").doc(rwClaimUid), {
+    userId: rwClaimUid, email: "rw25@gmail.com", role: "rw", kodeWilayah: "RW25",
+    lingkungan: "Cimenyan II", rw: "025", rt: "", name: "BUDI SANTOSO",
+    jabatan: "KETUA RW. 25", active: true, assignedBy: rwClaimUid,
+    inviteId: invId, username: "RW25", firstLoginAt: now, lastLoginAt: now,
+    loginCount: 1, updatedAt: now,
+  });
+  await assertSucceeds(claimBatch.commit());
+
+  // Self-claim against nonexistent invite is cleanly denied
+  const dbA = testEnv.authenticatedContext(WARGA_A, { email: "alice@gmail.com", email_verified: true }).firestore();
+  await assertFails(dbA.collection("staffRoles").doc(WARGA_A).set({
+    userId: WARGA_A, email: "alice@gmail.com", role: "rw", kodeWilayah: "RW99",
+    lingkungan: "", rw: "099", rt: "", name: "Fake", jabatan: "KETUA RW. 99",
+    active: true, assignedBy: WARGA_A, inviteId: missingInvId, loginCount: 1, updatedAt: now,
+  }));
+
+  // Attachment create for nonexistent parent submission is cleanly denied
+  await assertFails(dbA.collection("submissions").doc("does_not_exist").collection("attachments").doc("ktp").set({
+    userId: WARGA_A, slotId: "ktp", label: "e-KTP", mimeType: "image/jpeg",
+    base64Data: "data_base64_valid_payload_1234567890", createdAt: now,
+  }));
+});
+

@@ -164,12 +164,8 @@ private data class NavTab(
 
 private sealed interface PendingAuthIntent {
     data object None : PendingAuthIntent
-    data object Warga : PendingAuthIntent
-    data object FrontOffice : PendingAuthIntent
-    data object Supervisor : PendingAuthIntent
-    data object Admin : PendingAuthIntent
-    data class StaffReturning(val role: AppRole) : PendingAuthIntent
-    data class StaffCredential(val role: AppRole, val username: String, val password: String) : PendingAuthIntent
+    data object GoogleAuto : PendingAuthIntent
+    data class CredentialLogin(val username: String, val password: String) : PendingAuthIntent
 }
 
 @Composable
@@ -223,11 +219,25 @@ private fun LanteraRootApp(onExitApp: () -> Unit) {
         pendingAuthIntent = PendingAuthIntent.None
         authLoading = true
 
-        val isPrimary = rootRepo.isPrimaryAdminEmail(user.email) && user.isEmailVerified
-        val isAdmin = rootRepo.resolveIsAdmin(user)
-        val isSupervisor = if (isAdmin) false else rootRepo.resolveIsSupervisor(user)
-        val isFrontOffice = if (isAdmin || isSupervisor) false else rootRepo.resolveIsFrontOffice(user)
-        val existingStaff = if (isAdmin || isSupervisor || isFrontOffice) null else rootRepo.resolveStaffRole(user)
+        val grantsResult = rootRepo.fetchSessionRoles(user)
+        val grants = grantsResult.getOrNull()
+        if (grants == null) {
+            authError = friendlyErrorMessage(
+                grantsResult.exceptionOrNull() ?: IllegalStateException("Gagal memverifikasi hak akses."),
+                "Gagal memverifikasi hak akses akun. Periksa koneksi internet Anda lalu coba lagi.",
+            )
+            authLoading = false
+            resolvedSession = null
+            if (intent != PendingAuthIntent.None) {
+                performSignOut(credentialManager, scope)
+            }
+            return@LaunchedEffect
+        }
+        val isPrimary = grants.isPrimaryAdmin
+        val isAdmin = grants.isAdmin
+        val isSupervisor = grants.isSupervisor
+        val isFrontOffice = grants.isFrontOffice
+        val existingStaff = grants.staffRole
 
         fun rejectAndSignOut(message: String) {
             authError = message
@@ -247,21 +257,7 @@ private fun LanteraRootApp(onExitApp: () -> Unit) {
         }
 
         when (intent) {
-            is PendingAuthIntent.Admin -> {
-                if (!isAdmin) {
-                    val msg = when {
-                        isSupervisor -> "Akun Google ini memiliki akses Supervisor (atasan Front Office), bukan Admin. Silakan masuk melalui tab Supervisor."
-                        isFrontOffice -> "Akun Google ini memiliki akses Front Office (terbatas), bukan Admin. Silakan masuk melalui tab Front Office."
-                        else -> "Akun Google ini belum memiliki akses Admin Kelurahan. Gunakan ${AppConstants.PRIMARY_ADMIN_EMAIL} atau minta Admin utama menugaskan Anda."
-                    }
-                    rejectAndSignOut(msg)
-                    return@LaunchedEffect
-                }
-                rootRepo.ensureUserProfile(user, isPrimary)
-                resolvedSession = ResolvedSession(user, AppRole.ADMIN, isPrimary, null)
-            }
-
-            is PendingAuthIntent.Supervisor -> {
+            is PendingAuthIntent.CredentialLogin -> {
                 when {
                     isAdmin -> {
                         rootRepo.ensureUserProfile(user, isPrimary)
@@ -272,70 +268,10 @@ private fun LanteraRootApp(onExitApp: () -> Unit) {
                         resolvedSession = ResolvedSession(user, AppRole.SUPERVISOR, false, null)
                     }
                     isFrontOffice -> {
-                        rejectAndSignOut(
-                            "Akun Google ini memiliki akses Front Office, bukan Supervisor. Silakan masuk melalui tab Front Office."
-                        )
-                        return@LaunchedEffect
-                    }
-                    else -> {
-                        rejectAndSignOut(
-                            "Akun Google ini belum memiliki akses Supervisor. Minta Admin Utama memberikan akses Supervisor di menu Pengaturan setelah akun ini masuk minimal sekali."
-                        )
-                        return@LaunchedEffect
-                    }
-                }
-            }
-
-            is PendingAuthIntent.FrontOffice -> {
-                when {
-                    isAdmin -> {
-                        rootRepo.ensureUserProfile(user, isPrimary)
-                        resolvedSession = ResolvedSession(user, AppRole.ADMIN, isPrimary, null)
-                    }
-                    isFrontOffice -> {
                         rootRepo.ensureUserProfile(user, isPrimary)
                         resolvedSession = ResolvedSession(user, AppRole.FRONT_OFFICE, false, null)
                     }
-                    isSupervisor -> {
-                        rejectAndSignOut(
-                            "Akun Google ini terdaftar sebagai Supervisor. Silakan masuk melalui tab Supervisor."
-                        )
-                        return@LaunchedEffect
-                    }
-                    else -> {
-                        rejectAndSignOut(
-                            "Akun Google ini belum memiliki akses Front Office. Minta Admin Utama memberikan akses Front Office di menu Pengaturan setelah akun ini masuk minimal sekali."
-                        )
-                        return@LaunchedEffect
-                    }
-                }
-            }
-
-            is PendingAuthIntent.StaffCredential -> {
-                when {
-                    isAdmin -> {
-                        rootRepo.ensureUserProfile(user, isPrimary)
-                        resolvedSession = ResolvedSession(user, AppRole.ADMIN, isPrimary, null)
-                    }
-                    isSupervisor -> {
-                        rejectAndSignOut(
-                            "Akun Google ini terdaftar sebagai Supervisor. Silakan masuk melalui tab Supervisor."
-                        )
-                        return@LaunchedEffect
-                    }
-                    isFrontOffice -> {
-                        rejectAndSignOut(
-                            "Akun Google ini terdaftar sebagai Front Office. Silakan masuk melalui tab Front Office."
-                        )
-                        return@LaunchedEffect
-                    }
                     existingStaff != null -> {
-                        if (!existingStaff.role.equals(intent.role.key, ignoreCase = true)) {
-                            rejectAndSignOut(
-                                "Akun Google ini sudah terhubung sebagai ${existingStaff.jabatan} (${existingStaff.kodeWilayah}). Silakan masuk melalui tab yang sesuai."
-                            )
-                            return@LaunchedEffect
-                        }
                         val updatedStaff = recordAndEnrichStaff(existingStaff)
                         rootRepo.ensureUserProfile(user, isPrimary)
                         resolvedSession = ResolvedSession(user, updatedStaff.roleEnum(), isPrimary, updatedStaff)
@@ -345,7 +281,7 @@ private fun LanteraRootApp(onExitApp: () -> Unit) {
                             user = user,
                             username = intent.username,
                             password = intent.password,
-                            expectedRole = intent.role.key,
+                            expectedRole = null,
                         )
                         val claimed = claimRes.getOrNull()
                         if (claimed == null) {
@@ -362,45 +298,7 @@ private fun LanteraRootApp(onExitApp: () -> Unit) {
                 }
             }
 
-            is PendingAuthIntent.StaffReturning -> {
-                when {
-                    isAdmin -> {
-                        rootRepo.ensureUserProfile(user, isPrimary)
-                        resolvedSession = ResolvedSession(user, AppRole.ADMIN, isPrimary, null)
-                    }
-                    isSupervisor -> {
-                        rejectAndSignOut(
-                            "Akun Google ini terdaftar sebagai Supervisor. Silakan masuk melalui tab Supervisor."
-                        )
-                        return@LaunchedEffect
-                    }
-                    isFrontOffice -> {
-                        rejectAndSignOut(
-                            "Akun Google ini terdaftar sebagai Front Office. Silakan masuk melalui tab Front Office."
-                        )
-                        return@LaunchedEffect
-                    }
-                    existingStaff != null -> {
-                        if (!existingStaff.role.equals(intent.role.key, ignoreCase = true)) {
-                            rejectAndSignOut(
-                                "Akun Google ini terhubung sebagai ${existingStaff.jabatan} (${existingStaff.kodeWilayah}). Silakan pindah tab yang sesuai."
-                            )
-                            return@LaunchedEffect
-                        }
-                        val updatedStaff = recordAndEnrichStaff(existingStaff)
-                        rootRepo.ensureUserProfile(user, isPrimary)
-                        resolvedSession = ResolvedSession(user, updatedStaff.roleEnum(), isPrimary, updatedStaff)
-                    }
-                    else -> {
-                        rejectAndSignOut(
-                            "Akun Google ini belum terhubung ke jabatan Ketua RT/RW. Masukkan Username (Kode Wilayah) dan Password terlebih dahulu."
-                        )
-                        return@LaunchedEffect
-                    }
-                }
-            }
-
-            PendingAuthIntent.Warga, PendingAuthIntent.None -> {
+            PendingAuthIntent.GoogleAuto, PendingAuthIntent.None -> {
                 val (role, finalStaff) = when {
                     isAdmin -> AppRole.ADMIN to null
                     isSupervisor -> AppRole.SUPERVISOR to null
@@ -455,28 +353,12 @@ private fun LanteraRootApp(onExitApp: () -> Unit) {
             isLoading = authLoading || (currentUser != null && session == null && authError.isNullOrBlank()),
             errorMessage = authError,
             initialPrefs = savedLoginPrefs,
-            onWargaGoogleSignIn = {
-                scope.launch { userPrefs.saveLoginPrefs(savedLoginPrefs.rememberMe, AppRole.WARGA.key, "") }
-                startGoogleSignInWithIntent(PendingAuthIntent.Warga)
+            onCredentialSignIn = { username, password, rememberMe ->
+                scope.launch { userPrefs.saveLoginUsername(rememberMe, username) }
+                startGoogleSignInWithIntent(PendingAuthIntent.CredentialLogin(username, password))
             },
-            onStaffCredentialSignIn = { role, username, password, rememberMe ->
-                scope.launch { userPrefs.saveLoginPrefs(rememberMe, role.key, username) }
-                startGoogleSignInWithIntent(PendingAuthIntent.StaffCredential(role, username, password))
-            },
-            onStaffReturningGoogleSignIn = { role ->
-                startGoogleSignInWithIntent(PendingAuthIntent.StaffReturning(role))
-            },
-            onFrontOfficeGoogleSignIn = {
-                scope.launch { userPrefs.saveLoginPrefs(savedLoginPrefs.rememberMe, AppRole.FRONT_OFFICE.key, "") }
-                startGoogleSignInWithIntent(PendingAuthIntent.FrontOffice)
-            },
-            onSupervisorGoogleSignIn = {
-                scope.launch { userPrefs.saveLoginPrefs(savedLoginPrefs.rememberMe, AppRole.SUPERVISOR.key, "") }
-                startGoogleSignInWithIntent(PendingAuthIntent.Supervisor)
-            },
-            onAdminGoogleSignIn = {
-                scope.launch { userPrefs.saveLoginPrefs(savedLoginPrefs.rememberMe, AppRole.ADMIN.key, "") }
-                startGoogleSignInWithIntent(PendingAuthIntent.Admin)
+            onGoogleSignIn = {
+                startGoogleSignInWithIntent(PendingAuthIntent.GoogleAuto)
             },
             onClearError = { authError = null },
         )
@@ -606,12 +488,9 @@ private fun AuthenticatedShell(
     )
 
     val submissionsState by vm.submissionsState.collectAsStateWithLifecycle()
+    val submissionsHasMore by vm.submissionsHasMore.collectAsStateWithLifecycle()
+    val submissionsLoadingMore by vm.submissionsLoadingMore.collectAsStateWithLifecycle()
     val userProfile by vm.userProfile.collectAsStateWithLifecycle()
-    val officeSettings by vm.officeSettings.collectAsStateWithLifecycle()
-    val citizensState by vm.citizensState.collectAsStateWithLifecycle()
-    val allUsers by vm.allUsers.collectAsStateWithLifecycle()
-    val officials by vm.officials.collectAsStateWithLifecycle()
-    val staffRoles by vm.staffRoles.collectAsStateWithLifecycle()
     val notificationLogs by vm.notificationLogs.collectAsStateWithLifecycle()
     val unreadCount by vm.unreadNotifications.collectAsStateWithLifecycle()
     val cachedSqlCount by vm.cachedSqlCount.collectAsStateWithLifecycle()
@@ -630,7 +509,6 @@ private fun AuthenticatedShell(
     }
 
     val submissions = (submissionsState as? UiState.Success)?.data.orEmpty()
-    val citizensCount = (citizensState as? UiState.Success)?.data?.size ?: 0
     val isWarga = session.role == AppRole.WARGA
     val canCreateSubmission = isWarga || session.isFrontOffice
 
@@ -718,11 +596,19 @@ private fun AuthenticatedShell(
                 )
             }
             session.isAdmin && showAdminOfficials -> {
+                val officials by vm.officials.collectAsStateWithLifecycle()
+                val staffRoles by vm.staffRoles.collectAsStateWithLifecycle()
+                val allUsers by vm.allUsers.collectAsStateWithLifecycle()
+                val usersHasMore by vm.usersHasMore.collectAsStateWithLifecycle()
+                val usersLoadingMore by vm.usersLoadingMore.collectAsStateWithLifecycle()
                 AdminOfficialsScreen(
                     officials = officials,
                     staffRoles = staffRoles,
                     allUsers = allUsers,
                     isBusy = isBusy,
+                    hasMoreUsers = usersHasMore,
+                    isLoadingMoreUsers = usersLoadingMore,
+                    onLoadMoreUsers = { vm.loadMoreUsers() },
                     onSaveOfficial = { official, username, password, done ->
                         vm.saveOfficial(official, username, password, done)
                     },
@@ -743,6 +629,7 @@ private fun AuthenticatedShell(
                 )
             }
             activeSubmission != null && (session.isAdmin || session.isFrontOffice || session.isSupervisor) -> {
+                val officeSettings by vm.officeSettings.collectAsStateWithLifecycle()
                 AdminSubmissionDetailScreen(
                     submission = activeSubmission,
                     officeSettings = officeSettings,
@@ -842,53 +729,78 @@ private fun AuthenticatedShell(
                     Box(mod) {
                         when {
                             session.isAdmin -> when (selectedTab) {
-                                0 -> AdminDashboardScreen(
-                                    adminEmail = vm.currentUserEmail,
-                                    isPrimaryAdmin = session.isPrimaryAdmin,
-                                    submissions = submissions,
-                                    citizenCount = citizensCount,
-                                    activeStaffCount = staffRoles.count { it.hasLoggedIn() },
-                                    totalOfficialsCount = officials.size,
-                                    unreadCount = unreadCount,
-                                    onOpenNotifications = openNotifications,
-                                    onOpenExportExcel = { showExportSheet = true },
-                                    onOpenOfficials = { showAdminOfficials = true },
-                                    onOpenAllRequests = { filter ->
-                                        adminStatusFilter = filter
-                                        selectedTab = 1
-                                    },
-                                    onSelectSubmission = { activeSubmissionId = it.id },
-                                )
+                                0 -> {
+                                    val dashboardCounts by vm.dashboardCounts.collectAsStateWithLifecycle()
+                                    AdminDashboardScreen(
+                                        adminEmail = vm.currentUserEmail,
+                                        isPrimaryAdmin = session.isPrimaryAdmin,
+                                        submissions = submissions,
+                                        citizenCount = dashboardCounts.citizenCount,
+                                        activeStaffCount = dashboardCounts.activeStaffCount,
+                                        totalOfficialsCount = dashboardCounts.totalOfficialsCount,
+                                        unreadCount = unreadCount,
+                                        onOpenNotifications = openNotifications,
+                                        onOpenExportExcel = { showExportSheet = true },
+                                        onOpenOfficials = { showAdminOfficials = true },
+                                        onOpenAllRequests = { filter ->
+                                            adminStatusFilter = filter
+                                            selectedTab = 1
+                                        },
+                                        onSelectSubmission = { activeSubmissionId = it.id },
+                                    )
+                                }
                                 1 -> AdminRequestsScreen(
                                     submissionsState = submissionsState,
                                     initialStatusFilter = adminStatusFilter,
                                     onSelectSubmission = { activeSubmissionId = it.id },
                                     onOpenExportExcel = { showExportSheet = true },
+                                    hasMore = submissionsHasMore,
+                                    isLoadingMore = submissionsLoadingMore,
+                                    onLoadMore = { vm.loadMoreSubmissions() },
                                 )
-                                2 -> AdminCitizensScreen(
-                                    citizensState = citizensState,
-                                    submissions = submissions,
-                                    isBusy = isBusy,
-                                    onSaveCitizen = { rec, done -> vm.saveCitizen(rec, done) },
-                                    onDeleteCitizen = { vm.deleteCitizen(it) },
-                                )
-                                else -> AdminSettingsScreen(
-                                    adminEmail = vm.currentUserEmail,
-                                    isPrimaryAdmin = session.isPrimaryAdmin,
-                                    settings = officeSettings,
-                                    allUsers = allUsers,
-                                    staffRoles = staffRoles,
-                                    totalOfficialsCount = officials.size,
-                                    soundEnabled = soundEnabled,
-                                    cachedSqlCount = cachedSqlCount,
-                                    isBusy = isBusy,
-                                    onSaveSettings = { vm.saveOfficeSettings(it) },
-                                    onSetUserAccessRole = { u, targetRole -> vm.setUserAccessRole(u, targetRole) },
-                                    onToggleSound = { vm.setSoundEnabled(it) },
-                                    onOpenOfficials = { showAdminOfficials = true },
-                                    onOpenExportExcel = { showExportSheet = true },
-                                    onSignOut = handleSignOut,
-                                )
+                                2 -> {
+                                    val citizensState by vm.citizensState.collectAsStateWithLifecycle()
+                                    val citizensHasMore by vm.citizensHasMore.collectAsStateWithLifecycle()
+                                    val citizensLoadingMore by vm.citizensLoadingMore.collectAsStateWithLifecycle()
+                                    AdminCitizensScreen(
+                                        citizensState = citizensState,
+                                        submissions = submissions,
+                                        isBusy = isBusy,
+                                        onSaveCitizen = { rec, done -> vm.saveCitizen(rec, done) },
+                                        onDeleteCitizen = { vm.deleteCitizen(it) },
+                                        hasMore = citizensHasMore,
+                                        isLoadingMore = citizensLoadingMore,
+                                        onLoadMore = { vm.loadMoreCitizens() },
+                                    )
+                                }
+                                else -> {
+                                    val officeSettings by vm.officeSettings.collectAsStateWithLifecycle()
+                                    val allUsers by vm.allUsers.collectAsStateWithLifecycle()
+                                    val usersHasMore by vm.usersHasMore.collectAsStateWithLifecycle()
+                                    val usersLoadingMore by vm.usersLoadingMore.collectAsStateWithLifecycle()
+                                    val staffRoles by vm.staffRoles.collectAsStateWithLifecycle()
+                                    val dashboardCounts by vm.dashboardCounts.collectAsStateWithLifecycle()
+                                    AdminSettingsScreen(
+                                        adminEmail = vm.currentUserEmail,
+                                        isPrimaryAdmin = session.isPrimaryAdmin,
+                                        settings = officeSettings,
+                                        allUsers = allUsers,
+                                        staffRoles = staffRoles,
+                                        totalOfficialsCount = dashboardCounts.totalOfficialsCount,
+                                        soundEnabled = soundEnabled,
+                                        cachedSqlCount = cachedSqlCount,
+                                        isBusy = isBusy,
+                                        onSaveSettings = { vm.saveOfficeSettings(it) },
+                                        onSetUserAccessRole = { u, targetRole -> vm.setUserAccessRole(u, targetRole) },
+                                        onToggleSound = { vm.setSoundEnabled(it) },
+                                        onOpenOfficials = { showAdminOfficials = true },
+                                        onOpenExportExcel = { showExportSheet = true },
+                                        onSignOut = handleSignOut,
+                                        hasMoreUsers = usersHasMore,
+                                        isLoadingMoreUsers = usersLoadingMore,
+                                        onLoadMoreUsers = { vm.loadMoreUsers() },
+                                    )
+                                }
                             }
                             session.isFrontOffice -> when (selectedTab) {
                                 0 -> AdminDashboardScreen(
@@ -917,6 +829,9 @@ private fun AuthenticatedShell(
                                     onSelectSubmission = { activeSubmissionId = it.id },
                                     onOpenExportExcel = {},
                                     onOpenNewSubmission = { showServicePicker = true },
+                                    hasMore = submissionsHasMore,
+                                    isLoadingMore = submissionsLoadingMore,
+                                    onLoadMore = { vm.loadMoreSubmissions() },
                                 )
                                 else -> FrontOfficeProfileScreen(
                                     displayName = userProfile?.displayName?.ifBlank { vm.currentUserName } ?: vm.currentUserName,
@@ -951,6 +866,9 @@ private fun AuthenticatedShell(
                                     viewerRole = AppRole.SUPERVISOR,
                                     onSelectSubmission = { activeSubmissionId = it.id },
                                     onOpenExportExcel = {},
+                                    hasMore = submissionsHasMore,
+                                    isLoadingMore = submissionsLoadingMore,
+                                    onLoadMore = { vm.loadMoreSubmissions() },
                                 )
                                 else -> FrontOfficeProfileScreen(
                                     displayName = userProfile?.displayName?.ifBlank { vm.currentUserName } ?: vm.currentUserName,
@@ -978,6 +896,9 @@ private fun AuthenticatedShell(
                                     submissionsState = submissionsState,
                                     initialFilter = officialFilter,
                                     onSelectSubmission = { activeSubmissionId = it.id },
+                                    hasMore = submissionsHasMore,
+                                    isLoadingMore = submissionsLoadingMore,
+                                    onLoadMore = { vm.loadMoreSubmissions() },
                                 )
                                 else -> OfficialProfileScreen(
                                     staffRole = activeStaffRole,
@@ -1002,12 +923,18 @@ private fun AuthenticatedShell(
                                     submissionsState = submissionsState,
                                     onSelectSubmission = { activeSubmissionId = it.id },
                                     onStartNew = { showServicePicker = true },
+                                    hasMore = submissionsHasMore,
+                                    isLoadingMore = submissionsLoadingMore,
+                                    onLoadMore = { vm.loadMoreSubmissions() },
                                 )
-                                2 -> CitizenContactsScreen(
-                                    senderName = userProfile?.displayName?.ifBlank { vm.currentUserName } ?: vm.currentUserName,
-                                    officeSettings = officeSettings,
-                                    onOpenLiveChat = { showLiveChat = true },
-                                )
+                                2 -> {
+                                    val officeSettings by vm.officeSettings.collectAsStateWithLifecycle()
+                                    CitizenContactsScreen(
+                                        senderName = userProfile?.displayName?.ifBlank { vm.currentUserName } ?: vm.currentUserName,
+                                        officeSettings = officeSettings,
+                                        onOpenLiveChat = { showLiveChat = true },
+                                    )
+                                }
                                 else -> CitizenProfileScreen(
                                     email = vm.currentUserEmail,
                                     profile = userProfile,

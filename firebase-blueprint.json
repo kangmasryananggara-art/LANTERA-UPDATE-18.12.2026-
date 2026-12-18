@@ -182,7 +182,8 @@
         "userId", "trackingCode", "serviceCode", "serviceName", "status",
         "applicantName", "applicantEmail", "applicantWhatsapp", "nik",
         "lingkungan", "rw", "rt", "purpose", "formData", "attachmentSlots",
-        "statusHistory", "statementAccepted", "printCount", "createdAt", "updatedAt"
+        "statusHistory", "statementAccepted", "printCount", "createdByRole",
+        "createdAt", "updatedAt"
       ]
     },
     "SubmissionAttachment": {

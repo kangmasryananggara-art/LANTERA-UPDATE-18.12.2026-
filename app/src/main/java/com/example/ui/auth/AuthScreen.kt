@@ -34,15 +34,10 @@ import androidx.compose.material.icons.automirrored.outlined.ArrowForward
 import androidx.compose.material.icons.automirrored.outlined.Chat
 import androidx.compose.material.icons.automirrored.outlined.Login
 import androidx.compose.material.icons.filled.Favorite
-import androidx.compose.material.icons.outlined.AdminPanelSettings
-import androidx.compose.material.icons.outlined.Badge
-import androidx.compose.material.icons.outlined.Groups
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.Person
 import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.Speed
-import androidx.compose.material.icons.outlined.SupervisorAccount
-import androidx.compose.material.icons.outlined.SupportAgent
 import androidx.compose.material.icons.outlined.VerifiedUser
 import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material.icons.outlined.VisibilityOff
@@ -95,47 +90,25 @@ import androidx.compose.ui.window.DialogProperties
 import com.example.R
 import com.example.data.local.SavedLoginPrefs
 import com.example.data.model.AppConstants
-import com.example.data.model.AppRole
 import com.example.ui.components.lanternRaysBackdrop
 import com.example.ui.theme.CivicCrimson
 import com.example.ui.theme.LanteraTheme
 import com.example.util.FormatUtils
-
-enum class AuthLoginTab(val key: String) {
-    WARGA("warga"),
-    RT("rt"),
-    RW("rw"),
-    FRONT_OFFICE("front_office"),
-    SUPERVISOR("supervisor"),
-    ADMIN("admin"),
-    ;
-
-    companion object {
-        fun fromKey(raw: String): AuthLoginTab =
-            entries.firstOrNull { it.key.equals(raw.trim(), ignoreCase = true) } ?: WARGA
-    }
-}
 
 @Composable
 fun AuthScreen(
     isLoading: Boolean,
     errorMessage: String?,
     initialPrefs: SavedLoginPrefs,
-    onWargaGoogleSignIn: () -> Unit,
-    onStaffCredentialSignIn: (role: AppRole, username: String, password: String, rememberMe: Boolean) -> Unit,
-    onStaffReturningGoogleSignIn: (role: AppRole) -> Unit,
-    onFrontOfficeGoogleSignIn: () -> Unit,
-    onSupervisorGoogleSignIn: () -> Unit,
-    onAdminGoogleSignIn: () -> Unit,
+    onCredentialSignIn: (username: String, password: String, rememberMe: Boolean) -> Unit,
+    onGoogleSignIn: () -> Unit,
     onClearError: () -> Unit = {},
 ) {
     val ext = LanteraTheme.extended
     val context = LocalContext.current
-    val emptyCredError = stringResource(R.string.auth_error_empty_credentials)
+    val emptyCredError = stringResource(R.string.auth_error_empty_credentials_unified)
 
-    var selectedTab by rememberSaveable { mutableStateOf(AuthLoginTab.WARGA) }
-    var rtUsername by rememberSaveable { mutableStateOf("") }
-    var rwUsername by rememberSaveable { mutableStateOf("") }
+    var username by rememberSaveable { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
     var passwordVisible by remember { mutableStateOf(false) }
     var rememberMe by rememberSaveable { mutableStateOf(false) }
@@ -147,10 +120,8 @@ fun AuthScreen(
         if (initialPrefs.loaded && !prefsApplied) {
             prefsApplied = true
             rememberMe = initialPrefs.rememberMe
-            selectedTab = AuthLoginTab.fromKey(initialPrefs.lastTab)
-            if (initialPrefs.rememberMe) {
-                if (rtUsername.isBlank()) rtUsername = initialPrefs.rtUsername
-                if (rwUsername.isBlank()) rwUsername = initialPrefs.rwUsername
+            if (initialPrefs.rememberMe && username.isBlank()) {
+                username = initialPrefs.savedUsername
             }
         }
     }
@@ -292,7 +263,7 @@ fun AuthScreen(
                     }
                 }
 
-                // 4-tab role sign-in card
+                // Unified username/password + Google sign-in card
                 Surface(
                     color = MaterialTheme.colorScheme.surface,
                     shape = RoundedCornerShape(24.dp),
@@ -300,31 +271,16 @@ fun AuthScreen(
                     shadowElevation = 2.dp,
                     modifier = Modifier.fillMaxWidth(),
                 ) {
-                    val activeUsername = if (selectedTab == AuthLoginTab.RW) rwUsername else rtUsername
-                    val onUsernameChange: (String) -> Unit = { v ->
-                        localError = null
-                        if (selectedTab == AuthLoginTab.RW) rwUsername = v else rtUsername = v
-                    }
-                    val activeStaffRole = if (selectedTab == AuthLoginTab.RW) AppRole.RW else AppRole.RT
                     val displayedError = localError?.takeIf { it.isNotBlank() } ?: errorMessage
-                    val switchTab: (AuthLoginTab) -> Unit = { target ->
-                        if (selectedTab != target) {
-                            selectedTab = target
-                            password = ""
-                            passwordVisible = false
-                            localError = null
-                            onClearError()
-                        }
-                    }
 
-                    val submitStaffForm: () -> Unit = {
-                        val u = activeUsername.trim()
+                    val submitCredentialForm: () -> Unit = {
+                        val u = username.trim()
                         val p = password.trim()
                         if (u.isBlank() || p.isBlank()) {
                             localError = emptyCredError
                         } else {
                             localError = null
-                            onStaffCredentialSignIn(activeStaffRole, u, p, rememberMe)
+                            onCredentialSignIn(u, p, rememberMe)
                         }
                     }
 
@@ -344,98 +300,11 @@ fun AuthScreen(
                             )
                             Spacer(Modifier.height(4.dp))
                             Text(
-                                text = when (selectedTab) {
-                                    AuthLoginTab.WARGA -> stringResource(R.string.auth_sign_in_subtitle)
-                                    AuthLoginTab.RT -> stringResource(R.string.auth_rt_subtitle)
-                                    AuthLoginTab.RW -> stringResource(R.string.auth_rw_subtitle)
-                                    AuthLoginTab.FRONT_OFFICE -> stringResource(R.string.auth_front_office_subtitle)
-                                    AuthLoginTab.SUPERVISOR -> stringResource(R.string.auth_supervisor_subtitle)
-                                    AuthLoginTab.ADMIN -> stringResource(R.string.auth_admin_subtitle)
-                                },
+                                text = stringResource(R.string.auth_unified_subtitle),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 textAlign = TextAlign.Center,
                             )
-                        }
-
-                        // Crisp 2x2 role selector grid (all >= 48.dp touch targets)
-                        Surface(
-                            color = MaterialTheme.colorScheme.surfaceContainerLow,
-                            shape = RoundedCornerShape(16.dp),
-                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Column(
-                                verticalArrangement = Arrangement.spacedBy(6.dp),
-                                modifier = Modifier.fillMaxWidth().padding(6.dp),
-                            ) {
-                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
-                                    AuthRoleTabButton(
-                                        label = stringResource(R.string.auth_tab_warga),
-                                        icon = Icons.Outlined.Person,
-                                        selected = selectedTab == AuthLoginTab.WARGA,
-                                        enabled = !isLoading,
-                                        selectedColor = MaterialTheme.colorScheme.primary,
-                                        selectedContentColor = MaterialTheme.colorScheme.onPrimary,
-                                        onClick = { switchTab(AuthLoginTab.WARGA) },
-                                        modifier = Modifier.weight(1f).testTag("auth_tab_warga"),
-                                    )
-                                    AuthRoleTabButton(
-                                        label = stringResource(R.string.auth_tab_rt),
-                                        icon = Icons.Outlined.Badge,
-                                        selected = selectedTab == AuthLoginTab.RT,
-                                        enabled = !isLoading,
-                                        selectedColor = MaterialTheme.colorScheme.secondary,
-                                        selectedContentColor = MaterialTheme.colorScheme.onSecondary,
-                                        onClick = { switchTab(AuthLoginTab.RT) },
-                                        modifier = Modifier.weight(1f).testTag("auth_tab_rt"),
-                                    )
-                                }
-                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
-                                    AuthRoleTabButton(
-                                        label = stringResource(R.string.auth_tab_rw),
-                                        icon = Icons.Outlined.Groups,
-                                        selected = selectedTab == AuthLoginTab.RW,
-                                        enabled = !isLoading,
-                                        selectedColor = MaterialTheme.colorScheme.secondary,
-                                        selectedContentColor = MaterialTheme.colorScheme.onSecondary,
-                                        onClick = { switchTab(AuthLoginTab.RW) },
-                                        modifier = Modifier.weight(1f).testTag("auth_tab_rw"),
-                                    )
-                                    AuthRoleTabButton(
-                                        label = stringResource(R.string.auth_tab_front_office),
-                                        icon = Icons.Outlined.SupportAgent,
-                                        selected = selectedTab == AuthLoginTab.FRONT_OFFICE,
-                                        enabled = !isLoading,
-                                        selectedColor = MaterialTheme.colorScheme.secondary,
-                                        selectedContentColor = MaterialTheme.colorScheme.onSecondary,
-                                        onClick = { switchTab(AuthLoginTab.FRONT_OFFICE) },
-                                        modifier = Modifier.weight(1f).testTag("auth_tab_front_office"),
-                                    )
-                                }
-                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
-                                    AuthRoleTabButton(
-                                        label = stringResource(R.string.auth_tab_supervisor),
-                                        icon = Icons.Outlined.SupervisorAccount,
-                                        selected = selectedTab == AuthLoginTab.SUPERVISOR,
-                                        enabled = !isLoading,
-                                        selectedColor = MaterialTheme.colorScheme.secondary,
-                                        selectedContentColor = MaterialTheme.colorScheme.onSecondary,
-                                        onClick = { switchTab(AuthLoginTab.SUPERVISOR) },
-                                        modifier = Modifier.weight(1f).testTag("auth_tab_supervisor"),
-                                    )
-                                    AuthRoleTabButton(
-                                        label = stringResource(R.string.auth_tab_admin),
-                                        icon = Icons.Outlined.AdminPanelSettings,
-                                        selected = selectedTab == AuthLoginTab.ADMIN,
-                                        enabled = !isLoading,
-                                        selectedColor = MaterialTheme.colorScheme.tertiary,
-                                        selectedContentColor = MaterialTheme.colorScheme.onTertiary,
-                                        onClick = { switchTab(AuthLoginTab.ADMIN) },
-                                        modifier = Modifier.weight(1f).testTag("auth_tab_admin"),
-                                    )
-                                }
-                            }
                         }
 
                         if (!displayedError.isNullOrBlank()) {
@@ -453,299 +322,191 @@ fun AuthScreen(
                             }
                         }
 
-                        when (selectedTab) {
-                            AuthLoginTab.WARGA -> {
-                                Button(
-                                    onClick = onWargaGoogleSignIn,
-                                    enabled = !isLoading,
-                                    shape = RoundedCornerShape(14.dp),
-                                    colors = ButtonDefaults.buttonColors(
-                                        containerColor = MaterialTheme.colorScheme.primary,
-                                    ),
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .height(54.dp)
-                                        .testTag("google_sign_in_button"),
-                                ) {
-                                    if (isLoading) {
-                                        CircularProgressIndicator(
-                                            color = MaterialTheme.colorScheme.onPrimary,
-                                            strokeWidth = 2.5.dp,
-                                            modifier = Modifier.size(22.dp),
-                                        )
-                                        Spacer(Modifier.width(12.dp))
-                                        Text(stringResource(R.string.auth_verifying))
-                                    } else {
-                                        Icon(Icons.AutoMirrored.Outlined.Login, contentDescription = null, modifier = Modifier.size(20.dp))
-                                        Spacer(Modifier.width(10.dp))
-                                        Text(
-                                            text = stringResource(R.string.auth_sign_in_button),
-                                            style = MaterialTheme.typography.labelLarge,
-                                        )
-                                    }
-                                }
-                            }
+                        OutlinedTextField(
+                            value = username,
+                            onValueChange = { value ->
+                                localError = null
+                                if (!errorMessage.isNullOrBlank()) onClearError()
+                                username = value
+                            },
+                            label = { Text(stringResource(R.string.auth_username_label_unified)) },
+                            placeholder = { Text(stringResource(R.string.auth_username_hint_unified)) },
+                            leadingIcon = { Icon(Icons.Outlined.Person, contentDescription = null) },
+                            singleLine = true,
+                            enabled = !isLoading,
+                            keyboardOptions = KeyboardOptions(
+                                capitalization = KeyboardCapitalization.None,
+                                autoCorrectEnabled = false,
+                                keyboardType = KeyboardType.Text,
+                                imeAction = ImeAction.Next,
+                            ),
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.fillMaxWidth().testTag("auth_username_input"),
+                        )
 
-                            AuthLoginTab.RT, AuthLoginTab.RW -> {
-                                OutlinedTextField(
-                                    value = activeUsername,
-                                    onValueChange = onUsernameChange,
-                                    label = { Text(stringResource(R.string.auth_username_label)) },
-                                    placeholder = {
-                                        Text(
-                                            stringResource(
-                                                if (selectedTab == AuthLoginTab.RW) R.string.auth_username_hint_rw
-                                                else R.string.auth_username_hint_rt
-                                            )
-                                        )
-                                    },
-                                    leadingIcon = { Icon(Icons.Outlined.Person, contentDescription = null) },
-                                    singleLine = true,
-                                    enabled = !isLoading,
-                                    keyboardOptions = KeyboardOptions(
-                                        capitalization = KeyboardCapitalization.Characters,
-                                        autoCorrectEnabled = false,
-                                        keyboardType = KeyboardType.Text,
-                                        imeAction = ImeAction.Next,
-                                    ),
-                                    shape = RoundedCornerShape(14.dp),
-                                    modifier = Modifier.fillMaxWidth().testTag("auth_username_input"),
-                                )
-                                OutlinedTextField(
-                                    value = password,
-                                    onValueChange = {
-                                        localError = null
-                                        password = it
-                                    },
-                                    label = { Text(stringResource(R.string.auth_password_label)) },
-                                    placeholder = { Text(stringResource(R.string.auth_password_hint)) },
-                                    leadingIcon = { Icon(Icons.Outlined.Lock, contentDescription = null) },
-                                    trailingIcon = {
-                                        IconButton(onClick = { passwordVisible = !passwordVisible }) {
-                                            Icon(
-                                                if (passwordVisible) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
-                                                contentDescription = if (passwordVisible) "Sembunyikan sandi" else "Tampilkan sandi",
-                                            )
-                                        }
-                                    },
-                                    visualTransformation = if (passwordVisible) VisualTransformation.None else PasswordVisualTransformation(),
-                                    singleLine = true,
-                                    enabled = !isLoading,
-                                    keyboardOptions = KeyboardOptions(
-                                        autoCorrectEnabled = false,
-                                        keyboardType = KeyboardType.Password,
-                                        imeAction = ImeAction.Done,
-                                    ),
-                                    keyboardActions = KeyboardActions(onDone = { if (!isLoading) submitStaffForm() }),
-                                    shape = RoundedCornerShape(14.dp),
-                                    modifier = Modifier.fillMaxWidth().testTag("auth_password_input"),
-                                )
-
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    modifier = Modifier.fillMaxWidth(),
+                        OutlinedTextField(
+                            value = password,
+                            onValueChange = { value ->
+                                localError = null
+                                if (!errorMessage.isNullOrBlank()) onClearError()
+                                password = value
+                            },
+                            label = { Text(stringResource(R.string.auth_password_label)) },
+                            placeholder = { Text(stringResource(R.string.auth_password_hint)) },
+                            leadingIcon = { Icon(Icons.Outlined.Lock, contentDescription = null) },
+                            trailingIcon = {
+                                IconButton(
+                                    onClick = { passwordVisible = !passwordVisible },
+                                    modifier = Modifier.testTag("auth_toggle_password_visibility"),
                                 ) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(10.dp))
-                                            .clickable(
-                                                enabled = !isLoading,
-                                                role = Role.Checkbox,
-                                                onClick = { rememberMe = !rememberMe },
-                                            )
-                                            .heightIn(min = 48.dp)
-                                            .padding(end = 8.dp)
-                                            .testTag("auth_remember_me_checkbox"),
-                                    ) {
-                                        Checkbox(
-                                            checked = rememberMe,
-                                            onCheckedChange = null,
-                                            enabled = !isLoading,
-                                        )
-                                        Spacer(Modifier.width(4.dp))
-                                        Text(
-                                            text = stringResource(R.string.auth_remember_me),
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onSurface,
-                                        )
-                                    }
-                                    TextButton(
-                                        onClick = { showForgotDialog = true },
-                                        enabled = !isLoading,
-                                        modifier = Modifier.heightIn(min = 48.dp).testTag("auth_forgot_password_button"),
-                                    ) {
-                                        Text(
-                                            text = stringResource(R.string.auth_forgot_password),
-                                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                                        )
-                                    }
-                                }
-
-                                Button(
-                                    onClick = submitStaffForm,
-                                    enabled = !isLoading,
-                                    shape = RoundedCornerShape(14.dp),
-                                    colors = ButtonDefaults.buttonColors(
-                                        containerColor = MaterialTheme.colorScheme.secondary,
-                                    ),
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .height(54.dp)
-                                        .testTag("auth_staff_login_button"),
-                                ) {
-                                    if (isLoading) {
-                                        CircularProgressIndicator(
-                                            color = MaterialTheme.colorScheme.onSecondary,
-                                            strokeWidth = 2.5.dp,
-                                            modifier = Modifier.size(22.dp),
-                                        )
-                                        Spacer(Modifier.width(12.dp))
-                                        Text(stringResource(R.string.auth_verifying))
-                                    } else {
-                                        Icon(Icons.AutoMirrored.Outlined.Login, contentDescription = null, modifier = Modifier.size(20.dp))
-                                        Spacer(Modifier.width(10.dp))
-                                        Text(
-                                            text = stringResource(
-                                                if (selectedTab == AuthLoginTab.RW) R.string.auth_login_rw_button
-                                                else R.string.auth_login_rt_button
-                                            ),
-                                            style = MaterialTheme.typography.labelLarge,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                    }
-                                }
-
-                                OutlinedButton(
-                                    onClick = { onStaffReturningGoogleSignIn(activeStaffRole) },
-                                    enabled = !isLoading,
-                                    shape = RoundedCornerShape(14.dp),
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .heightIn(min = 48.dp)
-                                        .testTag("auth_staff_returning_google_button"),
-                                ) {
-                                    Text(
-                                        text = stringResource(R.string.auth_returning_google_button),
-                                        style = MaterialTheme.typography.labelMedium,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
+                                    Icon(
+                                        imageVector = if (passwordVisible) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
+                                        contentDescription = stringResource(
+                                            if (passwordVisible) R.string.auth_hide_password_desc
+                                            else R.string.auth_show_password_desc
+                                        ),
                                     )
                                 }
+                            },
+                            visualTransformation = if (passwordVisible) VisualTransformation.None else PasswordVisualTransformation(),
+                            singleLine = true,
+                            enabled = !isLoading,
+                            keyboardOptions = KeyboardOptions(
+                                autoCorrectEnabled = false,
+                                keyboardType = KeyboardType.Password,
+                                imeAction = ImeAction.Done,
+                            ),
+                            keyboardActions = KeyboardActions(onDone = { if (!isLoading) submitCredentialForm() }),
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.fillMaxWidth().testTag("auth_password_input"),
+                        )
 
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable(
+                                        enabled = !isLoading,
+                                        role = Role.Checkbox,
+                                        onClick = { rememberMe = !rememberMe },
+                                    )
+                                    .heightIn(min = 48.dp)
+                                    .padding(end = 8.dp)
+                                    .testTag("auth_remember_me_checkbox"),
+                            ) {
+                                Checkbox(
+                                    checked = rememberMe,
+                                    onCheckedChange = null,
+                                    enabled = !isLoading,
+                                )
+                                Spacer(Modifier.width(4.dp))
                                 Text(
-                                    text = stringResource(R.string.auth_staff_google_note),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    textAlign = TextAlign.Center,
-                                    modifier = Modifier.fillMaxWidth(),
+                                    text = stringResource(R.string.auth_remember_me),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurface,
                                 )
                             }
-
-                            AuthLoginTab.FRONT_OFFICE -> {
-                                Button(
-                                    onClick = onFrontOfficeGoogleSignIn,
-                                    enabled = !isLoading,
-                                    shape = RoundedCornerShape(14.dp),
-                                    colors = ButtonDefaults.buttonColors(
-                                        containerColor = MaterialTheme.colorScheme.secondary,
-                                    ),
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .height(54.dp)
-                                        .testTag("auth_front_office_sign_in_button"),
-                                ) {
-                                    if (isLoading) {
-                                        CircularProgressIndicator(
-                                            color = MaterialTheme.colorScheme.onSecondary,
-                                            strokeWidth = 2.5.dp,
-                                            modifier = Modifier.size(22.dp),
-                                        )
-                                        Spacer(Modifier.width(12.dp))
-                                        Text(stringResource(R.string.auth_verifying))
-                                    } else {
-                                        Icon(Icons.Outlined.SupportAgent, contentDescription = null, modifier = Modifier.size(20.dp))
-                                        Spacer(Modifier.width(10.dp))
-                                        Text(
-                                            text = stringResource(R.string.auth_front_office_sign_in_button),
-                                            style = MaterialTheme.typography.labelLarge,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                    }
-                                }
-                            }
-
-                            AuthLoginTab.SUPERVISOR -> {
-                                Button(
-                                    onClick = onSupervisorGoogleSignIn,
-                                    enabled = !isLoading,
-                                    shape = RoundedCornerShape(14.dp),
-                                    colors = ButtonDefaults.buttonColors(
-                                        containerColor = MaterialTheme.colorScheme.secondary,
-                                    ),
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .height(54.dp)
-                                        .testTag("auth_supervisor_sign_in_button"),
-                                ) {
-                                    if (isLoading) {
-                                        CircularProgressIndicator(
-                                            color = MaterialTheme.colorScheme.onSecondary,
-                                            strokeWidth = 2.5.dp,
-                                            modifier = Modifier.size(22.dp),
-                                        )
-                                        Spacer(Modifier.width(12.dp))
-                                        Text(stringResource(R.string.auth_verifying))
-                                    } else {
-                                        Icon(Icons.Outlined.SupervisorAccount, contentDescription = null, modifier = Modifier.size(20.dp))
-                                        Spacer(Modifier.width(10.dp))
-                                        Text(
-                                            text = stringResource(R.string.auth_supervisor_sign_in_button),
-                                            style = MaterialTheme.typography.labelLarge,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                    }
-                                }
-                            }
-
-                            AuthLoginTab.ADMIN -> {
-                                Button(
-                                    onClick = onAdminGoogleSignIn,
-                                    enabled = !isLoading,
-                                    shape = RoundedCornerShape(14.dp),
-                                    colors = ButtonDefaults.buttonColors(
-                                        containerColor = MaterialTheme.colorScheme.tertiary,
-                                    ),
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .height(54.dp)
-                                        .testTag("auth_admin_sign_in_button"),
-                                ) {
-                                    if (isLoading) {
-                                        CircularProgressIndicator(
-                                            color = MaterialTheme.colorScheme.onTertiary,
-                                            strokeWidth = 2.5.dp,
-                                            modifier = Modifier.size(22.dp),
-                                        )
-                                        Spacer(Modifier.width(12.dp))
-                                        Text(stringResource(R.string.auth_verifying))
-                                    } else {
-                                        Icon(Icons.Outlined.AdminPanelSettings, contentDescription = null, modifier = Modifier.size(20.dp))
-                                        Spacer(Modifier.width(10.dp))
-                                        Text(
-                                            text = stringResource(R.string.auth_admin_sign_in_button),
-                                            style = MaterialTheme.typography.labelLarge,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                    }
-                                }
+                            TextButton(
+                                onClick = { showForgotDialog = true },
+                                enabled = !isLoading,
+                                modifier = Modifier.heightIn(min = 48.dp).testTag("auth_forgot_password_button"),
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.auth_forgot_password),
+                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                )
                             }
                         }
+
+                        Button(
+                            onClick = submitCredentialForm,
+                            enabled = !isLoading,
+                            shape = RoundedCornerShape(14.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = MaterialTheme.colorScheme.primary,
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(54.dp)
+                                .testTag("auth_credential_login_button"),
+                        ) {
+                            if (isLoading) {
+                                CircularProgressIndicator(
+                                    color = MaterialTheme.colorScheme.onPrimary,
+                                    strokeWidth = 2.5.dp,
+                                    modifier = Modifier.size(22.dp),
+                                )
+                                Spacer(Modifier.width(12.dp))
+                                Text(stringResource(R.string.auth_verifying))
+                            } else {
+                                Icon(Icons.AutoMirrored.Outlined.Login, contentDescription = null, modifier = Modifier.size(20.dp))
+                                Spacer(Modifier.width(10.dp))
+                                Text(
+                                    text = stringResource(R.string.auth_login_button),
+                                    style = MaterialTheme.typography.labelLarge,
+                                )
+                            }
+                        }
+
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
+                        ) {
+                            HorizontalDivider(
+                                color = MaterialTheme.colorScheme.outlineVariant,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Text(
+                                text = stringResource(R.string.auth_or_divider),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            HorizontalDivider(
+                                color = MaterialTheme.colorScheme.outlineVariant,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+
+                        OutlinedButton(
+                            onClick = {
+                                localError = null
+                                onGoogleSignIn()
+                            },
+                            enabled = !isLoading,
+                            shape = RoundedCornerShape(14.dp),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 52.dp)
+                                .testTag("google_sign_in_button"),
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Outlined.Login,
+                                contentDescription = null,
+                                modifier = Modifier.size(20.dp),
+                            )
+                            Spacer(Modifier.width(10.dp))
+                            Text(
+                                text = stringResource(R.string.auth_sign_in_button),
+                                style = MaterialTheme.typography.labelLarge,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+
+                        Text(
+                            text = stringResource(R.string.auth_unified_google_note),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
                     }
                 }
 
@@ -811,16 +572,12 @@ fun AuthScreen(
     }
 
     if (showForgotDialog) {
-        val role = if (selectedTab == AuthLoginTab.RW) AppRole.RW else AppRole.RT
-        val initialCode = if (selectedTab == AuthLoginTab.RW) rwUsername else rtUsername
         ForgotPasswordDialog(
-            role = role,
-            initialUsername = initialCode,
+            initialUsername = username,
             onSendWhatsApp = { code ->
                 showForgotDialog = false
-                val roleName = if (role == AppRole.RW) "Ketua RW" else "Ketua RT"
                 val codePart = code.trim().ifBlank { "(belum diisi)" }
-                val msg = "Halo Admin Kelurahan Mekarsari, saya $roleName (Kode Wilayah: $codePart) lupa sandi akun LANTERA MEKARSARI. Mohon bantuan untuk mereset sandi/akses akun saya."
+                val msg = "Halo Admin Kelurahan Mekarsari, saya lupa sandi akun LANTERA MEKARSARI (Username: $codePart). Mohon bantuan untuk mereset sandi/akses akun saya."
                 FormatUtils.openWhatsApp(context, AppConstants.WHATSAPP_ADMIN_NUMBER, msg)
             },
             onDismiss = { showForgotDialog = false },
@@ -829,72 +586,31 @@ fun AuthScreen(
 }
 
 @Composable
-private fun AuthRoleTabButton(
-    label: String,
-    icon: ImageVector,
-    selected: Boolean,
-    enabled: Boolean,
-    selectedColor: Color,
-    selectedContentColor: Color,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    Surface(
-        onClick = onClick,
-        enabled = enabled,
-        color = if (selected) selectedColor else MaterialTheme.colorScheme.surface,
-        contentColor = if (selected) selectedContentColor else MaterialTheme.colorScheme.onSurfaceVariant,
-        shape = RoundedCornerShape(12.dp),
-        border = if (selected) null else BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)),
-        modifier = modifier.heightIn(min = 48.dp),
-    ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.Center,
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-        ) {
-            Icon(icon, contentDescription = null, modifier = Modifier.size(18.dp))
-            Spacer(Modifier.width(6.dp))
-            Text(
-                text = label,
-                style = MaterialTheme.typography.labelMedium.copy(
-                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                ),
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
-    }
-}
-
-@Composable
 private fun ForgotPasswordDialog(
-    role: AppRole,
     initialUsername: String,
     onSendWhatsApp: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
     var kodeWilayah by remember { mutableStateOf(initialUsername) }
-    val hint = stringResource(if (role == AppRole.RW) R.string.auth_username_hint_rw else R.string.auth_username_hint_rt)
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(stringResource(R.string.auth_forgot_title), style = MaterialTheme.typography.titleMedium) },
+        title = { Text(stringResource(R.string.auth_forgot_title_unified), style = MaterialTheme.typography.titleMedium) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
-                    text = stringResource(R.string.auth_forgot_body),
+                    text = stringResource(R.string.auth_forgot_body_unified),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 OutlinedTextField(
                     value = kodeWilayah,
                     onValueChange = { kodeWilayah = it },
-                    label = { Text(stringResource(R.string.auth_username_label)) },
-                    placeholder = { Text(hint) },
+                    label = { Text(stringResource(R.string.auth_username_label_unified)) },
+                    placeholder = { Text(stringResource(R.string.auth_username_hint_unified)) },
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(
-                        capitalization = KeyboardCapitalization.Characters,
+                        capitalization = KeyboardCapitalization.None,
                         autoCorrectEnabled = false,
                     ),
                     shape = RoundedCornerShape(12.dp),

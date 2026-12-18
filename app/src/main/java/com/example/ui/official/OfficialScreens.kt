@@ -83,6 +83,7 @@ import com.example.data.model.SubmissionStatus
 import com.example.data.model.UiState
 import com.example.ui.citizen.SubmissionSummaryCard
 import com.example.ui.components.EmptyStateCard
+import com.example.ui.components.LoadMoreListFooter
 import com.example.ui.components.ErrorStateCard
 import com.example.ui.components.SectionHeader
 import com.example.ui.components.lanternRaysBackdrop
@@ -364,6 +365,9 @@ fun OfficialRequestsScreen(
     submissionsState: UiState<List<LetterSubmission>>,
     initialFilter: OfficialFilter,
     onSelectSubmission: (LetterSubmission) -> Unit,
+    hasMore: Boolean = false,
+    isLoadingMore: Boolean = false,
+    onLoadMore: () -> Unit = {},
 ) {
     val role = staffRole.roleEnum()
     var query by remember { mutableStateOf("") }
@@ -446,11 +450,22 @@ fun OfficialRequestsScreen(
                     }
                 }
                 if (filtered.isEmpty()) {
-                    Box(Modifier.fillMaxWidth().widthIn(max = 760.dp).padding(16.dp)) {
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                        modifier = Modifier.fillMaxWidth().widthIn(max = 760.dp).padding(16.dp),
+                    ) {
                         EmptyStateCard(
                             title = "Tidak ada permohonan",
                             subtitle = "Ubah filter atau kata kunci pencarian untuk melihat daftar lainnya.",
                         )
+                        if (submissionsState.data.isNotEmpty()) {
+                            LoadMoreListFooter(
+                                hasMore = hasMore,
+                                isLoadingMore = isLoadingMore,
+                                onLoadMore = onLoadMore,
+                                testTag = "official_requests_load_more",
+                            )
+                        }
                     }
                 } else {
                     LazyColumn(
@@ -462,6 +477,18 @@ fun OfficialRequestsScreen(
                         items(filtered, key = { it.id }) { sub ->
                             Box(Modifier.fillMaxWidth().widthIn(max = 760.dp)) {
                                 SubmissionSummaryCard(sub = sub, showApplicant = true, onClick = { onSelectSubmission(sub) })
+                            }
+                        }
+                        if (hasMore || isLoadingMore) {
+                            item(key = "load_more_footer") {
+                                Box(Modifier.fillMaxWidth().widthIn(max = 760.dp)) {
+                                    LoadMoreListFooter(
+                                        hasMore = hasMore,
+                                        isLoadingMore = isLoadingMore,
+                                        onLoadMore = onLoadMore,
+                                        testTag = "official_requests_load_more",
+                                    )
+                                }
                             }
                         }
                     }

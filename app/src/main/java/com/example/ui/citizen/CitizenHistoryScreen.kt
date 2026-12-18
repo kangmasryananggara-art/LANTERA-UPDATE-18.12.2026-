@@ -48,6 +48,7 @@ import com.example.data.model.SubmissionStatus
 import com.example.data.model.UiState
 import com.example.ui.components.EmptyStateCard
 import com.example.ui.components.ErrorStateCard
+import com.example.ui.components.LoadMoreListFooter
 import com.example.ui.components.StatusBadge
 import com.example.util.FormatUtils
 
@@ -56,6 +57,9 @@ fun CitizenHistoryScreen(
     submissionsState: UiState<List<LetterSubmission>>,
     onSelectSubmission: (LetterSubmission) -> Unit,
     onStartNew: () -> Unit,
+    hasMore: Boolean = false,
+    isLoadingMore: Boolean = false,
+    onLoadMore: () -> Unit = {},
 ) {
     var query by remember { mutableStateOf("") }
     var statusFilter by remember { mutableStateOf<SubmissionStatus?>(null) }
@@ -144,7 +148,10 @@ fun CitizenHistoryScreen(
                     }
                 }
                 if (filtered.isEmpty()) {
-                    Box(Modifier.fillMaxWidth().widthIn(max = 720.dp).padding(16.dp)) {
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                        modifier = Modifier.fillMaxWidth().widthIn(max = 720.dp).padding(16.dp),
+                    ) {
                         EmptyStateCard(
                             title = if (submissionsState.data.isEmpty()) "Belum ada pengajuan surat" else "Tidak ditemukan",
                             subtitle = if (submissionsState.data.isEmpty()) {
@@ -155,6 +162,14 @@ fun CitizenHistoryScreen(
                             actionLabel = if (submissionsState.data.isEmpty()) "Ajukan Layanan" else null,
                             onAction = if (submissionsState.data.isEmpty()) onStartNew else null,
                         )
+                        if (submissionsState.data.isNotEmpty()) {
+                            LoadMoreListFooter(
+                                hasMore = hasMore,
+                                isLoadingMore = isLoadingMore,
+                                onLoadMore = onLoadMore,
+                                testTag = "citizen_history_load_more",
+                            )
+                        }
                     }
                 } else {
                     LazyColumn(
@@ -166,6 +181,18 @@ fun CitizenHistoryScreen(
                         items(filtered, key = { it.id }) { sub ->
                             Box(Modifier.fillMaxWidth().widthIn(max = 720.dp)) {
                                 SubmissionSummaryCard(sub = sub, showApplicant = false, onClick = { onSelectSubmission(sub) })
+                            }
+                        }
+                        if (hasMore || isLoadingMore) {
+                            item(key = "load_more_footer") {
+                                Box(Modifier.fillMaxWidth().widthIn(max = 720.dp)) {
+                                    LoadMoreListFooter(
+                                        hasMore = hasMore,
+                                        isLoadingMore = isLoadingMore,
+                                        onLoadMore = onLoadMore,
+                                        testTag = "citizen_history_load_more",
+                                    )
+                                }
                             }
                         }
                     }

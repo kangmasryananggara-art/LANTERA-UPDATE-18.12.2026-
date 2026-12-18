@@ -10,6 +10,7 @@ import com.example.data.local.LocalCacheDao
 import com.example.data.local.NotificationLogEntity
 import com.example.data.model.AppConstants
 import com.example.data.model.AppRole
+import com.example.data.model.AttachmentSlot
 import com.example.data.model.CitizenRecord
 import com.example.data.model.LetterSubmission
 import com.example.data.model.OfficeSettings
@@ -26,20 +27,26 @@ import com.google.firebase.Firebase
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.FirebaseUser
 import com.google.firebase.auth.auth
+import com.google.firebase.firestore.AggregateSource
+import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.DocumentSnapshot.ServerTimestampBehavior
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
-import com.google.firebase.firestore.MetadataChanges
+import com.google.firebase.firestore.Query
+import com.google.firebase.firestore.QuerySnapshot
+import com.google.firebase.firestore.WriteBatch
 import com.google.firebase.firestore.snapshots
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.emitAll
-import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.tasks.await
 import java.util.Locale
 
@@ -48,6 +55,48 @@ data class PendingAttachmentUpload(
     val label: String,
     val base64Data: String,
 )
+
+data class PageResult<T>(
+    val items: List<T>,
+    val lastDocument: DocumentSnapshot?,
+    val hasMore: Boolean,
+)
+
+data class FrontOfficeCursor(
+    val verifiedLast: DocumentSnapshot? = null,
+    val verifiedHasMore: Boolean = false,
+    val ownLast: DocumentSnapshot? = null,
+    val ownHasMore: Boolean = false,
+) {
+    val hasMore: Boolean get() = (verifiedHasMore && verifiedLast != null) || (ownHasMore && ownLast != null)
+}
+
+data class FrontOfficePageResult(
+    val items: List<LetterSubmission>,
+    val cursor: FrontOfficeCursor,
+)
+
+data class ResolvedRoleGrants(
+    val isPrimaryAdmin: Boolean,
+    val isAdmin: Boolean,
+    val isSupervisor: Boolean,
+    val isFrontOffice: Boolean,
+    val staffRole: StaffRole?,
+)
+
+data class AdminDashboardCounts(
+    val citizenCount: Int = 0,
+    val activeStaffCount: Int = 0,
+    val totalOfficialsCount: Int = OfficialsCatalog.ALL_OFFICIALS.size,
+)
+
+sealed interface SubmissionQueryScope {
+    data object Admin : SubmissionQueryScope
+    data object Supervisor : SubmissionQueryScope
+    data class Citizen(val userId: String) : SubmissionQueryScope
+    data class Rt(val rw: String, val rt: String) : SubmissionQueryScope
+    data class Rw(val rw: String) : SubmissionQueryScope
+}
 
 class LanteraRepository(
     private val db: FirebaseFirestore,
@@ -87,59 +136,179 @@ class LanteraRepository(
     fun isPrimaryAdminEmail(email: String?): Boolean =
         email?.trim()?.equals(AppConstants.PRIMARY_ADMIN_EMAIL, ignoreCase = true) == true
 
-    suspend fun resolveIsAdmin(user: FirebaseUser): Boolean {
+    private fun safeUserEmail(user: FirebaseUser, fallback: String): String =
+        user.email?.trim()?.takeIf { it.length >= 3 }?.take(150) ?: fallback
+
+    private suspend fun checkIsAdmin(user: FirebaseUser): Boolean {
         if (isPrimaryAdminEmail(user.email) && user.isEmailVerified) return true
+        val path = "admins/${user.uid}"
         return try {
-            val doc = db.collection("admins").document(user.uid).get().await()
-            doc.exists()
+            db.collection("admins").document(user.uid).get().await().exists()
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.GET, "admins/${user.uid}")
-            false
+            handleFirestoreError(e, OperationType.GET, path)
+            throw e
         }
     }
 
-    suspend fun resolveIsFrontOffice(user: FirebaseUser): Boolean {
+    private suspend fun checkIsFrontOffice(user: FirebaseUser): Boolean {
         val path = "frontOffices/${user.uid}"
         return try {
-            val doc = db.collection("frontOffices").document(user.uid).get().await()
-            doc.exists()
+            db.collection("frontOffices").document(user.uid).get().await().exists()
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.GET, path)
-            false
+            throw e
         }
     }
 
-    suspend fun resolveIsSupervisor(user: FirebaseUser): Boolean {
+    private suspend fun checkIsSupervisor(user: FirebaseUser): Boolean {
         val path = "supervisors/${user.uid}"
         return try {
-            val doc = db.collection("supervisors").document(user.uid).get().await()
-            doc.exists()
+            db.collection("supervisors").document(user.uid).get().await().exists()
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.GET, path)
-            false
+            throw e
         }
     }
 
-    suspend fun resolveStaffRole(user: FirebaseUser): StaffRole? {
+    private suspend fun checkStaffRole(user: FirebaseUser): StaffRole? {
         val path = "staffRoles/${user.uid}"
         return try {
             val doc = db.collection("staffRoles").document(user.uid).get().await()
             if (!doc.exists()) return null
             val role = doc.toObject(StaffRole::class.java, ServerTimestampBehavior.ESTIMATE)
-            if (role != null && role.active && role.rw.isNotBlank()) role else null
+            val isValidActive = role != null && role.active && role.rw.isNotBlank() && (
+                role.role.equals("rw", ignoreCase = true) ||
+                    (role.role.equals("rt", ignoreCase = true) && role.rt.isNotBlank())
+                )
+            if (isValidActive) role else null
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.GET, path)
-            null
+            throw e
         }
     }
+
+    suspend fun resolveIsAdmin(user: FirebaseUser): Boolean =
+        try { checkIsAdmin(user) } catch (e: CancellationException) { throw e } catch (_: Exception) { false }
+
+    suspend fun resolveIsFrontOffice(user: FirebaseUser): Boolean =
+        try { checkIsFrontOffice(user) } catch (e: CancellationException) { throw e } catch (_: Exception) { false }
+
+    suspend fun resolveIsSupervisor(user: FirebaseUser): Boolean =
+        try { checkIsSupervisor(user) } catch (e: CancellationException) { throw e } catch (_: Exception) { false }
+
+    private fun isValidInviteIdFormat(id: String): Boolean =
+        id.length == 64 && id.all { it in '0'..'9' || it in 'a'..'f' }
+
+    private fun <T : Any> QuerySnapshot.toPageResult(
+        pageSize: Int,
+        clazz: Class<T>,
+    ): PageResult<T> {
+        val hasMore = documents.size > pageSize
+        val pageDocs = if (hasMore) documents.take(pageSize) else documents
+        val items = pageDocs.mapNotNull { doc ->
+            doc.toObject(clazz, ServerTimestampBehavior.ESTIMATE)
+        }
+        return PageResult(
+            items = items,
+            lastDocument = pageDocs.lastOrNull(),
+            hasMore = hasMore,
+        )
+    }
+
+    suspend fun fetchSessionRoles(user: FirebaseUser): Result<ResolvedRoleGrants> {
+        val isPrimary = isPrimaryAdminEmail(user.email) && user.isEmailVerified
+        if (isPrimary) {
+            return Result.success(
+                ResolvedRoleGrants(
+                    isPrimaryAdmin = true,
+                    isAdmin = true,
+                    isSupervisor = false,
+                    isFrontOffice = false,
+                    staffRole = null,
+                )
+            )
+        }
+        return try {
+            val grants = coroutineScope {
+                val adminDef = async { checkIsAdmin(user) }
+                val supervisorDef = async { checkIsSupervisor(user) }
+                val frontOfficeDef = async { checkIsFrontOffice(user) }
+                val staffDef = async { checkStaffRole(user) }
+                val isAdmin = adminDef.await()
+                val isSupervisor = if (isAdmin) false else supervisorDef.await()
+                val isFrontOffice = if (isAdmin || isSupervisor) false else frontOfficeDef.await()
+                val staff = if (isAdmin || isSupervisor || isFrontOffice) null else staffDef.await()
+                ResolvedRoleGrants(
+                    isPrimaryAdmin = false,
+                    isAdmin = isAdmin,
+                    isSupervisor = isSupervisor,
+                    isFrontOffice = isFrontOffice,
+                    staffRole = staff,
+                )
+            }
+            Result.success(grants)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun resolveSessionRoles(user: FirebaseUser): ResolvedRoleGrants =
+        fetchSessionRoles(user).getOrElse {
+            ResolvedRoleGrants(
+                isPrimaryAdmin = false,
+                isAdmin = false,
+                isSupervisor = false,
+                isFrontOffice = false,
+                staffRole = null,
+            )
+        }
+
+    suspend fun fetchAdminDashboardCounts(): AdminDashboardCounts = coroutineScope {
+        val citizensDef = async {
+            try {
+                db.collection("citizens").count().get(AggregateSource.SERVER).await().count.toInt()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                handleFirestoreError(e, OperationType.LIST, "citizens")
+                0
+            }
+        }
+        val activeStaffDef = async {
+            try {
+                db.collection("staffRoles")
+                    .whereGreaterThan("loginCount", 0L)
+                    .count()
+                    .get(AggregateSource.SERVER)
+                    .await()
+                    .count
+                    .toInt()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                handleFirestoreError(e, OperationType.LIST, "staffRoles")
+                0
+            }
+        }
+        AdminDashboardCounts(
+            citizenCount = citizensDef.await(),
+            activeStaffCount = activeStaffDef.await(),
+            totalOfficialsCount = OfficialsCatalog.ALL_OFFICIALS.size,
+        )
+    }
+
+    suspend fun resolveStaffRole(user: FirebaseUser): StaffRole? =
+        try { checkStaffRole(user) } catch (e: CancellationException) { throw e } catch (_: Exception) { null }
 
     suspend fun ensureUserProfile(user: FirebaseUser, isPrimaryAdmin: Boolean): Result<UserProfile> {
         val path = "users/${user.uid}"
@@ -152,10 +321,10 @@ class LanteraRepository(
                 Result.success(existing)
             } else {
                 val role = if (isPrimaryAdmin) "admin" else "warga"
-                val displayName = (user.displayName?.takeIf { it.isNotBlank() }
-                    ?: user.email?.substringBefore("@")
+                val displayName = (user.displayName?.trim()?.takeIf { it.isNotBlank() }
+                    ?: user.email?.trim()?.substringBefore("@")?.takeIf { it.isNotBlank() }
                     ?: "Pengguna").take(120)
-                val email = (user.email ?: "user@example.com").take(150)
+                val email = safeUserEmail(user, "user@example.com")
                 val payload = mapOf(
                     "userId" to user.uid,
                     "email" to email,
@@ -242,18 +411,41 @@ class LanteraRepository(
         }
     }
 
-    fun observeAllUsers(): Flow<List<UserProfile>> = flow {
+    private fun usersQuery(): Query =
+        db.collection("users").orderBy("displayName", Query.Direction.ASCENDING)
+
+    fun observeUsersHead(pageSize: Int = DEFAULT_PAGE_SIZE): Flow<PageResult<UserProfile>> = flow {
         val uid = requireUserId()
         val path = "users"
         emitAll(
-            db.collection(path)
+            usersQuery()
+                .limit((pageSize + 1).toLong())
                 .snapshots()
-                .map { snap ->
-                    snap.toObjects(UserProfile::class.java, ServerTimestampBehavior.ESTIMATE)
-                        .sortedBy { it.displayName.lowercase() }
-                }
+                .map { snap -> snap.toPageResult(pageSize, UserProfile::class.java) }
+                .distinctUntilChanged { a, b -> a.items == b.items && a.hasMore == b.hasMore }
                 .logFirestoreErrors(OperationType.LIST, path, uid)
         )
+    }
+
+    suspend fun fetchMoreUsers(
+        afterDocument: DocumentSnapshot,
+        pageSize: Int = DEFAULT_PAGE_SIZE,
+    ): Result<PageResult<UserProfile>> {
+        val path = "users"
+        return try {
+            requireUserId()
+            val snap = usersQuery()
+                .startAfter(afterDocument)
+                .limit((pageSize + 1).toLong())
+                .get()
+                .await()
+            Result.success(snap.toPageResult(pageSize, UserProfile::class.java))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.LIST, path)
+            Result.failure(e)
+        }
     }
 
     suspend fun setUserAccessRole(target: UserProfile, targetRole: AppRole): Result<Unit> {
@@ -267,6 +459,7 @@ class LanteraRepository(
             val adminRef = db.collection("admins").document(target.userId)
             val supervisorRef = db.collection("supervisors").document(target.userId)
             val frontOfficeRef = db.collection("frontOffices").document(target.userId)
+            val staffRef = db.collection("staffRoles").document(target.userId)
             val userRef = db.collection("users").document(target.userId)
             val grantPayload = mapOf(
                 "userId" to target.userId,
@@ -281,24 +474,28 @@ class LanteraRepository(
                     batch.set(adminRef, grantPayload)
                     batch.delete(supervisorRef)
                     batch.delete(frontOfficeRef)
+                    batch.delete(staffRef)
                     batch.update(userRef, mapOf("role" to AppRole.ADMIN.key, "updatedAt" to FieldValue.serverTimestamp()))
                 }
                 AppRole.SUPERVISOR -> {
                     batch.set(supervisorRef, grantPayload)
                     batch.delete(adminRef)
                     batch.delete(frontOfficeRef)
+                    batch.delete(staffRef)
                     batch.update(userRef, mapOf("role" to AppRole.SUPERVISOR.key, "updatedAt" to FieldValue.serverTimestamp()))
                 }
                 AppRole.FRONT_OFFICE -> {
                     batch.set(frontOfficeRef, grantPayload)
                     batch.delete(adminRef)
                     batch.delete(supervisorRef)
+                    batch.delete(staffRef)
                     batch.update(userRef, mapOf("role" to AppRole.FRONT_OFFICE.key, "updatedAt" to FieldValue.serverTimestamp()))
                 }
                 else -> {
                     batch.delete(adminRef)
                     batch.delete(supervisorRef)
                     batch.delete(frontOfficeRef)
+                    batch.delete(staffRef)
                     batch.update(userRef, mapOf("role" to AppRole.WARGA.key, "updatedAt" to FieldValue.serverTimestamp()))
                 }
             }
@@ -346,7 +543,7 @@ class LanteraRepository(
                 "signerSubTitle" to settings.signerSubTitle.trim().take(100),
                 "signerName" to settings.signerName.trim().take(120),
                 "signerNip" to settings.signerNip.trim().take(60),
-                "letterCounter" to settings.letterCounter.coerceAtLeast(0L),
+                "letterCounter" to settings.letterCounter.coerceIn(0L, 1_000_000L),
                 "updatedAt" to FieldValue.serverTimestamp(),
             )
             db.collection("settings").document("office").set(payload).await()
@@ -360,121 +557,181 @@ class LanteraRepository(
     }
 
     // --- Submissions ---
-    fun observeSubmissionsForCitizen(userId: String): Flow<List<LetterSubmission>> = flow {
+    private fun submissionQueryFor(scope: SubmissionQueryScope): Query {
+        val base = db.collection("submissions")
+        return when (scope) {
+            SubmissionQueryScope.Admin -> base
+            SubmissionQueryScope.Supervisor -> base
+                .whereEqualTo("createdByRole", AppRole.FRONT_OFFICE.key)
+            is SubmissionQueryScope.Citizen -> base
+                .whereEqualTo("userId", scope.userId)
+                .whereEqualTo("createdByRole", AppRole.WARGA.key)
+            is SubmissionQueryScope.Rt -> {
+                val normRw = OfficialsCatalog.normalizeTerritoryCode(scope.rw).ifBlank { scope.rw.trim() }
+                val normRt = OfficialsCatalog.normalizeTerritoryCode(scope.rt).ifBlank { scope.rt.trim() }
+                base
+                    .whereEqualTo("rw", normRw)
+                    .whereEqualTo("rt", normRt)
+                    .whereEqualTo("createdByRole", AppRole.WARGA.key)
+            }
+            is SubmissionQueryScope.Rw -> {
+                val normRw = OfficialsCatalog.normalizeTerritoryCode(scope.rw).ifBlank { scope.rw.trim() }
+                base
+                    .whereEqualTo("rw", normRw)
+                    .whereEqualTo("rtVerified", true)
+            }
+        }.orderBy("createdAt", Query.Direction.DESCENDING)
+    }
+
+    private fun frontOfficeVerifiedQuery(): Query = db.collection("submissions")
+        .whereEqualTo("rtVerified", true)
+        .whereEqualTo("rwVerified", true)
+        .orderBy("createdAt", Query.Direction.DESCENDING)
+
+    private fun frontOfficeOwnQuery(userId: String): Query = db.collection("submissions")
+        .whereEqualTo("userId", userId)
+        .orderBy("createdAt", Query.Direction.DESCENDING)
+
+    private fun List<LetterSubmission>.sortedNewestFirst(): List<LetterSubmission> =
+        sortedByDescending { it.createdAt?.toDate()?.time ?: Long.MAX_VALUE }
+
+    fun observeSubmissionsHead(
+        scope: SubmissionQueryScope,
+        pageSize: Int = DEFAULT_PAGE_SIZE,
+    ): Flow<PageResult<LetterSubmission>> = flow {
         val uid = requireUserId()
         val path = "submissions"
         emitAll(
-            db.collection(path)
-                .whereEqualTo("userId", userId)
-                .snapshots(MetadataChanges.INCLUDE)
-                .map { snap ->
-                    snap.toObjects(LetterSubmission::class.java, ServerTimestampBehavior.ESTIMATE)
-                        .sortedByDescending { it.createdAt?.toDate()?.time ?: Long.MAX_VALUE }
-                }
-                .onEach { list -> syncSubmissionsToLocalSql(list) }
+            submissionQueryFor(scope)
+                .limit((pageSize + 1).toLong())
+                .snapshots()
+                .map { snap -> snap.toPageResult(pageSize, LetterSubmission::class.java) }
+                .distinctUntilChanged { a, b -> a.items == b.items && a.hasMore == b.hasMore }
                 .logFirestoreErrors(OperationType.LIST, path, uid)
         )
     }
 
-    fun observeAllSubmissionsForAdmin(): Flow<List<LetterSubmission>> = flow {
-        val uid = requireUserId()
+    suspend fun fetchMoreSubmissions(
+        scope: SubmissionQueryScope,
+        afterDocument: DocumentSnapshot,
+        pageSize: Int = DEFAULT_PAGE_SIZE,
+    ): Result<PageResult<LetterSubmission>> {
         val path = "submissions"
-        emitAll(
-            db.collection(path)
-                .snapshots(MetadataChanges.INCLUDE)
-                .map { snap ->
-                    snap.toObjects(LetterSubmission::class.java, ServerTimestampBehavior.ESTIMATE)
-                        .sortedByDescending { it.createdAt?.toDate()?.time ?: Long.MAX_VALUE }
-                }
-                .onEach { list -> syncSubmissionsToLocalSql(list) }
-                .logFirestoreErrors(OperationType.LIST, path, uid)
-        )
+        return try {
+            requireUserId()
+            val snap = submissionQueryFor(scope)
+                .startAfter(afterDocument)
+                .limit((pageSize + 1).toLong())
+                .get()
+                .await()
+            Result.success(snap.toPageResult(pageSize, LetterSubmission::class.java))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.LIST, path)
+            Result.failure(e)
+        }
     }
 
-    fun observeSubmissionsForFrontOffice(userId: String): Flow<List<LetterSubmission>> = flow {
+    fun observeFrontOfficeSubmissionsHead(
+        userId: String,
+        pageSize: Int = DEFAULT_PAGE_SIZE,
+    ): Flow<FrontOfficePageResult> = flow {
         val uid = requireUserId()
         val path = "submissions"
-        val verifiedFlow = db.collection(path)
-            .whereEqualTo("rtVerified", true)
-            .whereEqualTo("rwVerified", true)
-            .snapshots(MetadataChanges.INCLUDE)
-            .map { snap ->
-                snap.toObjects(LetterSubmission::class.java, ServerTimestampBehavior.ESTIMATE)
-                    .filterNot { it.createdByFrontOffice() }
-            }
-        val ownFlow = db.collection(path)
-            .whereEqualTo("userId", userId)
-            .snapshots(MetadataChanges.INCLUDE)
-            .map { snap ->
-                snap.toObjects(LetterSubmission::class.java, ServerTimestampBehavior.ESTIMATE)
-            }
+        val limit = (pageSize + 1).toLong()
+        val verifiedFlow = frontOfficeVerifiedQuery()
+            .limit(limit)
+            .snapshots()
+            .map { snap -> snap.toPageResult(pageSize, LetterSubmission::class.java) }
+        val ownFlow = frontOfficeOwnQuery(userId)
+            .limit(limit)
+            .snapshots()
+            .map { snap -> snap.toPageResult(pageSize, LetterSubmission::class.java) }
         emitAll(
             combine(verifiedFlow, ownFlow) { verified, own ->
-                (verified + own)
+                val merged = (verified.items.filterNot { it.createdByFrontOffice() } + own.items)
                     .associateBy { it.id }
                     .values
-                    .sortedByDescending { it.createdAt?.toDate()?.time ?: Long.MAX_VALUE }
+                    .toList()
+                    .sortedNewestFirst()
+                FrontOfficePageResult(
+                    items = merged,
+                    cursor = FrontOfficeCursor(
+                        verifiedLast = verified.lastDocument,
+                        verifiedHasMore = verified.hasMore,
+                        ownLast = own.lastDocument,
+                        ownHasMore = own.hasMore,
+                    ),
+                )
             }
-                .onEach { list -> syncSubmissionsToLocalSql(list) }
-                .logFirestoreErrors(OperationType.LIST, path, uid)
-        )
-    }
-
-    fun observeSubmissionsForSupervisor(): Flow<List<LetterSubmission>> = flow {
-        val uid = requireUserId()
-        val path = "submissions"
-        emitAll(
-            db.collection(path)
-                .whereEqualTo("createdByRole", AppRole.FRONT_OFFICE.key)
-                .snapshots(MetadataChanges.INCLUDE)
-                .map { snap ->
-                    snap.toObjects(LetterSubmission::class.java, ServerTimestampBehavior.ESTIMATE)
-                        .sortedByDescending { it.createdAt?.toDate()?.time ?: Long.MAX_VALUE }
+                .distinctUntilChanged { a, b ->
+                    a.items == b.items &&
+                        a.cursor.verifiedHasMore == b.cursor.verifiedHasMore &&
+                        a.cursor.ownHasMore == b.cursor.ownHasMore
                 }
-                .onEach { list -> syncSubmissionsToLocalSql(list) }
                 .logFirestoreErrors(OperationType.LIST, path, uid)
         )
     }
 
-    fun observeSubmissionsForRt(rw: String, rt: String): Flow<List<LetterSubmission>> = flow {
-        val uid = requireUserId()
+    suspend fun fetchMoreFrontOfficeSubmissions(
+        userId: String,
+        cursor: FrontOfficeCursor,
+        pageSize: Int = DEFAULT_PAGE_SIZE,
+    ): Result<FrontOfficePageResult> {
         val path = "submissions"
-        val normRw = OfficialsCatalog.normalizeTerritoryCode(rw).ifBlank { rw.trim() }
-        val normRt = OfficialsCatalog.normalizeTerritoryCode(rt).ifBlank { rt.trim() }
-        emitAll(
-            db.collection(path)
-                .whereEqualTo("rw", normRw)
-                .whereEqualTo("rt", normRt)
-                .snapshots(MetadataChanges.INCLUDE)
-                .map { snap ->
-                    snap.toObjects(LetterSubmission::class.java, ServerTimestampBehavior.ESTIMATE)
-                        .filterNot { it.createdByFrontOffice() }
-                        .sortedByDescending { it.createdAt?.toDate()?.time ?: Long.MAX_VALUE }
-                }
-                .onEach { list -> syncSubmissionsToLocalSql(list) }
-                .logFirestoreErrors(OperationType.LIST, path, uid)
-        )
+        return try {
+            requireUserId()
+            val limit = (pageSize + 1).toLong()
+            coroutineScope {
+                val verifiedDef = if (cursor.verifiedHasMore && cursor.verifiedLast != null) {
+                    async {
+                        frontOfficeVerifiedQuery()
+                            .startAfter(cursor.verifiedLast)
+                            .limit(limit)
+                            .get()
+                            .await()
+                            .toPageResult(pageSize, LetterSubmission::class.java)
+                    }
+                } else null
+                val ownDef = if (cursor.ownHasMore && cursor.ownLast != null) {
+                    async {
+                        frontOfficeOwnQuery(userId)
+                            .startAfter(cursor.ownLast)
+                            .limit(limit)
+                            .get()
+                            .await()
+                            .toPageResult(pageSize, LetterSubmission::class.java)
+                    }
+                } else null
+                val verified = verifiedDef?.await()
+                val own = ownDef?.await()
+                val merged = ((verified?.items.orEmpty().filterNot { it.createdByFrontOffice() }) + own?.items.orEmpty())
+                    .associateBy { it.id }
+                    .values
+                    .toList()
+                    .sortedNewestFirst()
+                Result.success(
+                    FrontOfficePageResult(
+                        items = merged,
+                        cursor = FrontOfficeCursor(
+                            verifiedLast = verified?.lastDocument ?: cursor.verifiedLast,
+                            verifiedHasMore = verified?.hasMore ?: false,
+                            ownLast = own?.lastDocument ?: cursor.ownLast,
+                            ownHasMore = own?.hasMore ?: false,
+                        ),
+                    )
+                )
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.LIST, path)
+            Result.failure(e)
+        }
     }
 
-    fun observeSubmissionsForRw(rw: String): Flow<List<LetterSubmission>> = flow {
-        val uid = requireUserId()
-        val path = "submissions"
-        val normRw = OfficialsCatalog.normalizeTerritoryCode(rw).ifBlank { rw.trim() }
-        emitAll(
-            db.collection(path)
-                .whereEqualTo("rw", normRw)
-                .whereEqualTo("rtVerified", true)
-                .snapshots(MetadataChanges.INCLUDE)
-                .map { snap ->
-                    snap.toObjects(LetterSubmission::class.java, ServerTimestampBehavior.ESTIMATE)
-                        .sortedByDescending { it.createdAt?.toDate()?.time ?: Long.MAX_VALUE }
-                }
-                .onEach { list -> syncSubmissionsToLocalSql(list) }
-                .logFirestoreErrors(OperationType.LIST, path, uid)
-        )
-    }
-
-    private suspend fun syncSubmissionsToLocalSql(items: List<LetterSubmission>) {
+    suspend fun cacheSubmissions(items: List<LetterSubmission>, replace: Boolean) {
         val dao = localDao ?: return
         try {
             val entities = items.map { sub ->
@@ -498,7 +755,11 @@ class LanteraRepository(
                     updatedAtMillis = sub.updatedAt?.toDate()?.time ?: System.currentTimeMillis(),
                 )
             }
-            dao.replaceSubmissions(entities)
+            if (replace) {
+                dao.replaceSubmissions(entities)
+            } else if (entities.isNotEmpty()) {
+                dao.upsertSubmissions(entities)
+            }
         } catch (_: Exception) {
             // Local SQL cache is best-effort
         }
@@ -530,10 +791,23 @@ class LanteraRepository(
                 .filter { it.key.isNotBlank() && it.value.isNotBlank() && !it.key.startsWith("penandatangan_") }
                 .take(48)
                 .associate { it.key.take(60) to it.value.trim().take(400) }
-            val slots = attachments.map { it.slotId }.take(8)
+            val uniqueAttachments = attachments
+                .filter { AttachmentSlot.fromId(it.slotId) != null }
+                .distinctBy { it.slotId }
+                .take(8)
+            val invalidAttachment = uniqueAttachments.firstOrNull { it.base64Data.length < 16 }
+            if (invalidAttachment != null) {
+                return Result.failure(
+                    IllegalArgumentException(
+                        "Foto ${invalidAttachment.label.ifBlank { invalidAttachment.slotId }} tidak valid atau kosong. Silakan unggah ulang."
+                    )
+                )
+            }
+            val slots = uniqueAttachments.map { it.slotId }
             val normRw = OfficialsCatalog.normalizeTerritoryCode(rw).ifBlank { rw.trim() }.take(10)
             val normRt = OfficialsCatalog.normalizeTerritoryCode(rt).ifBlank { rt.trim() }.take(10)
             val isFo = createdByRole == AppRole.FRONT_OFFICE.key
+            val resolvedCreatorRole = if (isFo) AppRole.FRONT_OFFICE.key else AppRole.WARGA.key
             val initialStatus = if (isFo) SubmissionStatus.MENUNGGU_SUPERVISOR else SubmissionStatus.MENUNGGU_RT
             val cleanCreatorName = createdByName.trim().ifBlank { "Front Office" }.take(120)
             val initialHistory = listOf(
@@ -550,7 +824,7 @@ class LanteraRepository(
                         status = initialStatus.name,
                         note = "Permohonan surat dikirim oleh pemohon. Menunggu verifikasi Ketua RT setempat.",
                         actorName = applicantName.trim().take(120),
-                        actorRole = "warga",
+                        actorRole = AppRole.WARGA.key,
                         timestampMillis = System.currentTimeMillis(),
                     ).toMap()
                 }
@@ -562,12 +836,12 @@ class LanteraRepository(
                 put("serviceName", service.title.take(140))
                 if (domicileSubtype.isNotBlank()) put("domicileSubtype", domicileSubtype.take(30))
                 put("status", initialStatus.name)
-                if (isFo) {
-                    put("createdByRole", AppRole.FRONT_OFFICE.key)
-                    if (createdByName.isNotBlank()) put("createdByName", createdByName.trim().take(120))
+                put("createdByRole", resolvedCreatorRole)
+                if (isFo && createdByName.isNotBlank()) {
+                    put("createdByName", createdByName.trim().take(120))
                 }
                 put("applicantName", applicantName.trim().take(120))
-                put("applicantEmail", (user.email ?: "warga@example.com").take(150))
+                put("applicantEmail", safeUserEmail(user, "warga@example.com"))
                 put("applicantWhatsapp", applicantWhatsapp.trim().take(30))
                 put("nik", nik.trim().take(20))
                 put("lingkungan", lingkungan.trim().take(40))
@@ -587,20 +861,33 @@ class LanteraRepository(
                 put("createdAt", FieldValue.serverTimestamp())
                 put("updatedAt", FieldValue.serverTimestamp())
             }
+            // Write the parent submission first so attachment rules verify an already-committed parent
+            // without relying on cross-document getAfter() or hitting batch access limits.
             docRef.set(payload).await()
-
-            // Upload each compressed attachment into its own subcollection document
-            for (att in attachments) {
-                val attRef = docRef.collection("attachments").document(att.slotId)
-                val attPayload = mapOf<String, Any>(
-                    "userId" to uid,
-                    "slotId" to att.slotId,
-                    "label" to att.label.take(100),
-                    "mimeType" to "image/jpeg",
-                    "base64Data" to att.base64Data.take(470000),
-                    "createdAt" to FieldValue.serverTimestamp(),
-                )
-                attRef.set(attPayload).await()
+            if (uniqueAttachments.isNotEmpty()) {
+                try {
+                    for (chunk in uniqueAttachments.chunked(5)) {
+                        val attBatch = db.batch()
+                        for (att in chunk) {
+                            val attRef = docRef.collection("attachments").document(att.slotId)
+                            val attPayload = mapOf<String, Any>(
+                                "userId" to uid,
+                                "slotId" to att.slotId,
+                                "label" to att.label.trim().ifBlank { att.slotId }.take(100),
+                                "mimeType" to "image/jpeg",
+                                "base64Data" to att.base64Data.take(470000),
+                                "createdAt" to FieldValue.serverTimestamp(),
+                            )
+                            attBatch.set(attRef, attPayload)
+                        }
+                        attBatch.commit().await()
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    handleFirestoreError(e, OperationType.CREATE, "$path/attachments")
+                    return Result.failure(e)
+                }
             }
             Result.success(docRef.id)
         } catch (e: CancellationException) {
@@ -671,46 +958,47 @@ class LanteraRepository(
                 isFo -> "Data pengajuan diperbarui oleh Front Office."
                 else -> "Data pengajuan diperbarui oleh admin."
             }
-            if (
-                isStatusChanged ||
-                statusChangedNote != null ||
-                adminNote.trim() != submission.adminNote.trim() ||
-                letterNumber.trim() != submission.letterNumber.trim() ||
-                updatedFormData != submission.formData ||
-                updatedApplicantName != submission.applicantName ||
-                updatedPurpose != submission.purpose
-            ) {
-                existingHistory.add(
-                    StatusHistoryEntry(
-                        status = newStatus.name,
-                        note = noteForHistory.take(300),
-                        actorName = actorName.ifBlank { defaultActorName }.take(100),
-                        actorRole = resolvedActorRole,
-                        timestampMillis = System.currentTimeMillis(),
-                    ).toMap()
-                )
-            }
-            val cleanedHistory = existingHistory.takeLast(34)
+            val cleanNote = adminNote.trim().take(500)
+            val cleanLetterNumber = letterNumber.trim().take(80)
+            val cleanName = updatedApplicantName.trim().ifBlank { submission.applicantName }.take(120)
+            val cleanWa = updatedWhatsapp.trim().ifBlank { submission.applicantWhatsapp }.take(30)
+            val cleanNik = updatedNik.trim().take(20)
+            val cleanLing = updatedLingkungan.trim().take(40)
+            val cleanRw = OfficialsCatalog.normalizeTerritoryCode(updatedRw).ifBlank { updatedRw.trim() }.take(10)
+            val cleanRt = OfficialsCatalog.normalizeTerritoryCode(updatedRt).ifBlank { updatedRt.trim() }.take(10)
+            val cleanPurpose = updatedPurpose.trim().take(300)
             val cleanedForm = updatedFormData.entries
                 .filter { it.key.isNotBlank() && it.value.isNotBlank() }
                 .take(48)
                 .associate { it.key.take(60) to it.value.trim().take(400) }
-            val payload = buildMap<String, Any> {
-                put("status", newStatus.name)
-                put("adminNote", adminNote.trim().take(500))
-                put("letterNumber", letterNumber.trim().take(80))
-                put("statusHistory", cleanedHistory)
-                put("applicantName", updatedApplicantName.trim().ifBlank { submission.applicantName }.take(120))
-                put("applicantWhatsapp", updatedWhatsapp.trim().ifBlank { submission.applicantWhatsapp }.take(30))
-                put("nik", updatedNik.trim().take(20))
-                put("lingkungan", updatedLingkungan.trim().take(40))
-                put("rw", OfficialsCatalog.normalizeTerritoryCode(updatedRw).ifBlank { updatedRw.trim() }.take(10))
-                put("rt", OfficialsCatalog.normalizeTerritoryCode(updatedRt).ifBlank { updatedRt.trim() }.take(10))
-                put("purpose", updatedPurpose.trim().take(300))
-                put("formData", cleanedForm)
-                put("updatedAt", FieldValue.serverTimestamp())
+            val diff = mutableMapOf<String, Any>()
+            if (isStatusChanged) diff["status"] = newStatus.name
+            if (cleanNote != submission.adminNote.trim()) diff["adminNote"] = cleanNote
+            if (cleanLetterNumber != submission.letterNumber.trim()) diff["letterNumber"] = cleanLetterNumber
+            if (cleanName != submission.applicantName) diff["applicantName"] = cleanName
+            if (cleanWa != submission.applicantWhatsapp) diff["applicantWhatsapp"] = cleanWa
+            if (cleanNik != submission.nik) diff["nik"] = cleanNik
+            if (cleanLing != submission.lingkungan) diff["lingkungan"] = cleanLing
+            if (cleanRw != submission.rw) diff["rw"] = cleanRw
+            if (cleanRt != submission.rt) diff["rt"] = cleanRt
+            if (cleanPurpose != submission.purpose) diff["purpose"] = cleanPurpose
+            if (cleanedForm != submission.formData) diff["formData"] = cleanedForm
+
+            if (diff.isEmpty() && statusChangedNote == null) {
+                return Result.success(Unit)
             }
-            db.collection("submissions").document(submission.id).update(payload).await()
+            existingHistory.add(
+                StatusHistoryEntry(
+                    status = newStatus.name,
+                    note = noteForHistory.take(300),
+                    actorName = actorName.ifBlank { defaultActorName }.take(100),
+                    actorRole = resolvedActorRole,
+                    timestampMillis = System.currentTimeMillis(),
+                ).toMap()
+            )
+            diff["statusHistory"] = existingHistory.takeLast(34)
+            diff["updatedAt"] = FieldValue.serverTimestamp()
+            db.collection("submissions").document(submission.id).update(diff).await()
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -906,6 +1194,8 @@ class LanteraRepository(
         val path = "officials"
         emitAll(
             db.collection(path)
+                .orderBy("kodeWilayah", Query.Direction.ASCENDING)
+                .limit(OFFICIALS_LIMIT)
                 .snapshots()
                 .map { snap -> snap.toObjects(OfficialRecord::class.java, ServerTimestampBehavior.ESTIMATE) }
                 .logFirestoreErrors(OperationType.LIST, path, uid)
@@ -917,10 +1207,82 @@ class LanteraRepository(
         val path = "staffRoles"
         emitAll(
             db.collection(path)
+                .orderBy("kodeWilayah", Query.Direction.ASCENDING)
+                .limit(OFFICIALS_LIMIT)
                 .snapshots()
                 .map { snap -> snap.toObjects(StaffRole::class.java, ServerTimestampBehavior.ESTIMATE) }
                 .logFirestoreErrors(OperationType.LIST, path, uid)
         )
+    }
+
+    private fun enqueueOfficialCredentialWrites(
+        batch: WriteBatch,
+        actorUid: String,
+        official: OfficialRecord,
+        newUsername: String,
+        newPassword: String,
+    ) {
+        val normRole = if (official.role.equals("rw", ignoreCase = true)) "rw" else "rt"
+        val normRw = OfficialsCatalog.normalizeTerritoryCode(official.rw).ifBlank { official.rw.trim() }
+        val normRt = if (normRole == "rt") {
+            OfficialsCatalog.normalizeTerritoryCode(official.rt).ifBlank { official.rt.trim() }
+        } else {
+            ""
+        }
+        val cleanName = official.name.trim().take(120)
+        require(cleanName.isNotBlank()) { "Nama Ketua ${normRole.uppercase()} wajib diisi." }
+        val cleanJabatan = official.jabatan.trim().ifBlank { "KETUA ${normRole.uppercase()}" }.take(60)
+        val cleanLing = official.lingkungan.trim().ifBlank { OfficialsCatalog.lingkunganForRw(normRw) }.take(40)
+        val cleanNik = official.nik.filter { it.isDigit() }.take(20)
+        val cleanPhone = official.phone.trim().take(30)
+        val trimmedUser = newUsername.trim().take(60)
+        val trimmedPass = newPassword.trim()
+
+        var targetInviteId = official.inviteId
+        var targetUsername = official.credentialUsername
+
+        if (trimmedPass.isNotBlank()) {
+            require(trimmedUser.length >= 3) { "Username minimal 3 karakter (contoh: RW08-RT05 atau RW25)." }
+            require(trimmedPass.length >= 4) { "Password minimal 4 karakter." }
+            val computedId = CredentialHash.computeInviteId(trimmedUser, trimmedPass)
+            if (isValidInviteIdFormat(official.inviteId) && official.inviteId != computedId) {
+                batch.delete(db.collection("officialInvites").document(official.inviteId))
+            }
+            val invitePayload = mapOf<String, Any>(
+                "role" to normRole,
+                "kodeWilayah" to official.kodeWilayah.take(30),
+                "lingkungan" to cleanLing,
+                "rw" to normRw,
+                "rt" to normRt,
+                "name" to cleanName,
+                "jabatan" to cleanJabatan,
+                "claimed" to false,
+                "createdBy" to actorUid,
+                "createdAt" to FieldValue.serverTimestamp(),
+            )
+            batch.set(db.collection("officialInvites").document(computedId), invitePayload)
+            targetInviteId = computedId
+            targetUsername = trimmedUser
+        } else if (trimmedUser.isNotBlank() && official.credentialUsername.isBlank()) {
+            targetUsername = trimmedUser
+        }
+
+        val officialPayload = mapOf<String, Any>(
+            "kodeWilayah" to official.kodeWilayah.take(30),
+            "role" to normRole,
+            "rw" to normRw,
+            "rt" to normRt,
+            "lingkungan" to cleanLing,
+            "name" to cleanName,
+            "phone" to cleanPhone,
+            "jabatan" to cleanJabatan,
+            "nik" to cleanNik,
+            "credentialUsername" to targetUsername,
+            "inviteId" to targetInviteId,
+            "active" to official.active,
+            "updatedAt" to FieldValue.serverTimestamp(),
+        )
+        batch.set(db.collection("officials").document(official.kodeWilayah), officialPayload)
     }
 
     suspend fun saveOfficialWithCredential(
@@ -931,71 +1293,9 @@ class LanteraRepository(
         val path = "officials/${official.kodeWilayah}"
         return try {
             val actorUid = requireUserId()
-            val normRole = if (official.role.equals("rw", ignoreCase = true)) "rw" else "rt"
-            val normRw = OfficialsCatalog.normalizeTerritoryCode(official.rw).ifBlank { official.rw.trim() }
-            val normRt = if (normRole == "rt") {
-                OfficialsCatalog.normalizeTerritoryCode(official.rt).ifBlank { official.rt.trim() }
-            } else {
-                ""
-            }
-            val cleanName = official.name.trim().take(120)
-            require(cleanName.isNotBlank()) { "Nama Ketua ${normRole.uppercase()} wajib diisi." }
-            val cleanJabatan = official.jabatan.trim().ifBlank { "KETUA ${normRole.uppercase()}" }.take(60)
-            val cleanLing = official.lingkungan.trim().ifBlank { OfficialsCatalog.lingkunganForRw(normRw) }.take(40)
-            val cleanNik = official.nik.filter { it.isDigit() }.take(20)
-            val cleanPhone = official.phone.trim().take(30)
-            val trimmedUser = newUsername.trim().take(60)
-            val trimmedPass = newPassword.trim()
-
-            var targetInviteId = official.inviteId
-            var targetUsername = official.credentialUsername
-
-            if (trimmedPass.isNotBlank()) {
-                require(trimmedUser.length >= 3) { "Username minimal 3 karakter (contoh: RW08-RT05 atau RW25)." }
-                require(trimmedPass.length >= 4) { "Password minimal 4 karakter." }
-                val computedId = CredentialHash.computeInviteId(trimmedUser, trimmedPass)
-                if (official.inviteId.isNotBlank() && official.inviteId != computedId) {
-                    try {
-                        db.collection("officialInvites").document(official.inviteId).delete().await()
-                    } catch (_: Exception) {
-                        // Ignore missing prior invite
-                    }
-                }
-                val invitePayload = mapOf<String, Any>(
-                    "role" to normRole,
-                    "kodeWilayah" to official.kodeWilayah.take(30),
-                    "lingkungan" to cleanLing,
-                    "rw" to normRw,
-                    "rt" to normRt,
-                    "name" to cleanName,
-                    "jabatan" to cleanJabatan,
-                    "claimed" to false,
-                    "createdBy" to actorUid,
-                    "createdAt" to FieldValue.serverTimestamp(),
-                )
-                db.collection("officialInvites").document(computedId).set(invitePayload).await()
-                targetInviteId = computedId
-                targetUsername = trimmedUser
-            } else if (trimmedUser.isNotBlank() && official.credentialUsername.isBlank()) {
-                targetUsername = trimmedUser
-            }
-
-            val officialPayload = mapOf<String, Any>(
-                "kodeWilayah" to official.kodeWilayah.take(30),
-                "role" to normRole,
-                "rw" to normRw,
-                "rt" to normRt,
-                "lingkungan" to cleanLing,
-                "name" to cleanName,
-                "phone" to cleanPhone,
-                "jabatan" to cleanJabatan,
-                "nik" to cleanNik,
-                "credentialUsername" to targetUsername,
-                "inviteId" to targetInviteId,
-                "active" to official.active,
-                "updatedAt" to FieldValue.serverTimestamp(),
-            )
-            db.collection("officials").document(official.kodeWilayah).set(officialPayload).await()
+            val batch = db.batch()
+            enqueueOfficialCredentialWrites(batch, actorUid, official, newUsername, newPassword)
+            batch.commit().await()
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -1028,16 +1328,6 @@ class LanteraRepository(
             } else {
                 ""
             }
-            if (!previousStaffUid.isNullOrBlank() && previousStaffUid != targetUser.userId) {
-                try {
-                    db.collection("staffRoles").document(previousStaffUid).delete().await()
-                    db.collection("users").document(previousStaffUid).update(
-                        mapOf("role" to "warga", "updatedAt" to FieldValue.serverTimestamp())
-                    ).await()
-                } catch (_: Exception) {
-                    // Best-effort cleanup of previous holder
-                }
-            }
             val staffPayload = mapOf<String, Any>(
                 "userId" to targetUser.userId,
                 "email" to targetUser.email.take(150),
@@ -1054,14 +1344,20 @@ class LanteraRepository(
                 "loginCount" to 0L,
                 "updatedAt" to FieldValue.serverTimestamp(),
             )
-            db.collection("staffRoles").document(targetUser.userId).set(staffPayload).await()
-            try {
-                db.collection("users").document(targetUser.userId).update(
-                    mapOf("role" to normRole, "updatedAt" to FieldValue.serverTimestamp())
-                ).await()
-            } catch (_: Exception) {
-                // staffRoles is authoritative; display role label update is best-effort
+            val batch = db.batch()
+            if (!previousStaffUid.isNullOrBlank() && previousStaffUid != targetUser.userId) {
+                batch.delete(db.collection("staffRoles").document(previousStaffUid))
+                batch.update(
+                    db.collection("users").document(previousStaffUid),
+                    mapOf("role" to AppRole.WARGA.key, "updatedAt" to FieldValue.serverTimestamp()),
+                )
             }
+            batch.set(db.collection("staffRoles").document(targetUser.userId), staffPayload)
+            batch.update(
+                db.collection("users").document(targetUser.userId),
+                mapOf("role" to normRole, "updatedAt" to FieldValue.serverTimestamp()),
+            )
+            batch.commit().await()
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -1075,14 +1371,13 @@ class LanteraRepository(
         val path = "staffRoles/${staffRole.userId}"
         return try {
             requireUserId()
-            db.collection("staffRoles").document(staffRole.userId).delete().await()
-            try {
-                db.collection("users").document(staffRole.userId).update(
-                    mapOf("role" to "warga", "updatedAt" to FieldValue.serverTimestamp())
-                ).await()
-            } catch (_: Exception) {
-                // Best-effort display label reset
-            }
+            val batch = db.batch()
+            batch.delete(db.collection("staffRoles").document(staffRole.userId))
+            batch.update(
+                db.collection("users").document(staffRole.userId),
+                mapOf("role" to AppRole.WARGA.key, "updatedAt" to FieldValue.serverTimestamp()),
+            )
+            batch.commit().await()
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -1106,10 +1401,9 @@ class LanteraRepository(
         return try {
             val actorUid = requireUserId()
             var updated = 0
-            // 2 writes per official (invite + official record) => 100 officials = 200 writes (< 500 batch limit)
+            // At most 3 writes per official (new invite + official record + optional stale invite delete) => <= 300 writes (< 500 batch limit)
             for (chunk in targets.chunked(100)) {
                 val batch = db.batch()
-                val staleInviteIds = mutableListOf<String>()
                 for (official in chunk) {
                     val normRole = if (official.role.equals("rw", ignoreCase = true)) "rw" else "rt"
                     val normRw = OfficialsCatalog.normalizeTerritoryCode(official.rw).ifBlank { official.rw.trim() }
@@ -1127,8 +1421,8 @@ class LanteraRepository(
                     val cleanPhone = official.phone.trim().take(30)
                     val username = code
                     val computedId = CredentialHash.computeInviteId(username, trimmedPass)
-                    if (official.inviteId.isNotBlank() && official.inviteId != computedId) {
-                        staleInviteIds.add(official.inviteId)
+                    if (isValidInviteIdFormat(official.inviteId) && official.inviteId != computedId) {
+                        batch.delete(db.collection("officialInvites").document(official.inviteId))
                     }
                     val invitePayload = mapOf<String, Any>(
                         "role" to normRole,
@@ -1163,17 +1457,6 @@ class LanteraRepository(
                     updated++
                 }
                 batch.commit().await()
-                if (staleInviteIds.isNotEmpty()) {
-                    try {
-                        val cleanup = db.batch()
-                        staleInviteIds.forEach { oldId ->
-                            cleanup.delete(db.collection("officialInvites").document(oldId))
-                        }
-                        cleanup.commit().await()
-                    } catch (_: Exception) {
-                        // Best-effort cleanup of replaced invite hashes
-                    }
-                }
             }
             Result.success(updated)
         } catch (e: CancellationException) {
@@ -1195,11 +1478,26 @@ class LanteraRepository(
             return Result.failure(IllegalArgumentException("Password baru minimal 4 karakter."))
         }
         val effectiveUser = newUsername.trim().ifBlank { official.kodeWilayah }
-        if (linkedStaff != null) {
-            val revokeRes = revokeStaffRole(linkedStaff)
-            if (revokeRes.isFailure) return revokeRes
+        val path = "officials/${official.kodeWilayah}"
+        return try {
+            val actorUid = requireUserId()
+            val batch = db.batch()
+            if (linkedStaff != null) {
+                batch.delete(db.collection("staffRoles").document(linkedStaff.userId))
+                batch.update(
+                    db.collection("users").document(linkedStaff.userId),
+                    mapOf("role" to AppRole.WARGA.key, "updatedAt" to FieldValue.serverTimestamp()),
+                )
+            }
+            enqueueOfficialCredentialWrites(batch, actorUid, official, effectiveUser, trimmedPass)
+            batch.commit().await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, path)
+            Result.failure(e)
         }
-        return saveOfficialWithCredential(official, effectiveUser, trimmedPass)
     }
 
     suspend fun recordStaffLogin(userId: String, hasFirstLogin: Boolean): Result<Unit> {
@@ -1271,10 +1569,10 @@ class LanteraRepository(
                 val actualLabel = if (role == "rw") "Ketua RW" else "Ketua RT"
                 val tabLabel = if (expectedRole.equals("rw", true)) "Ketua RW" else "Ketua RT"
                 return Result.failure(
-                    IllegalArgumentException("Kode wilayah $kodeWilayah terdaftar sebagai $actualLabel, bukan $tabLabel. Silakan pindah tab yang sesuai.")
+                    IllegalArgumentException("Kode wilayah $kodeWilayah terdaftar sebagai $actualLabel, bukan $tabLabel. Silakan gunakan akun yang sesuai.")
                 )
             }
-            val email = (user.email ?: "petugas@example.com").take(150)
+            val email = safeUserEmail(user, "petugas@example.com")
             val normalizedDisplayUser = CredentialHash.normalizeUsername(u).uppercase(Locale.ROOT).take(60)
             val batch = db.batch()
             batch.update(
@@ -1358,16 +1656,29 @@ class LanteraRepository(
         }
     }
 
-    suspend fun deleteSubmission(submissionId: String): Result<Unit> {
+    suspend fun deleteSubmission(
+        submissionId: String,
+        attachmentSlots: List<String>? = null,
+    ): Result<Unit> {
         val path = "submissions/$submissionId"
         return try {
             requireUserId()
-            val attSnap = db.collection("submissions").document(submissionId)
-                .collection("attachments").get().await()
-            for (doc in attSnap.documents) {
-                doc.reference.delete().await()
+            val subRef = db.collection("submissions").document(submissionId)
+            val batch = db.batch()
+            if (attachmentSlots != null) {
+                for (slot in attachmentSlots.distinct().take(8)) {
+                    if (slot.isNotBlank()) {
+                        batch.delete(subRef.collection("attachments").document(slot))
+                    }
+                }
+            } else {
+                val attSnap = subRef.collection("attachments").get().await()
+                for (doc in attSnap.documents) {
+                    batch.delete(doc.reference)
+                }
             }
-            db.collection("submissions").document(submissionId).delete().await()
+            batch.delete(subRef)
+            batch.commit().await()
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -1378,39 +1689,86 @@ class LanteraRepository(
     }
 
     // --- Centralized Citizen Registry (Admin only) ---
-    fun observeCitizens(): Flow<List<CitizenRecord>> = flow {
+    private fun citizensQuery(): Query =
+        db.collection("citizens").orderBy("fullName", Query.Direction.ASCENDING)
+
+    fun observeCitizensHead(pageSize: Int = DEFAULT_PAGE_SIZE): Flow<PageResult<CitizenRecord>> = flow {
         val uid = requireUserId()
         val path = "citizens"
         emitAll(
-            db.collection(path)
+            citizensQuery()
+                .limit((pageSize + 1).toLong())
                 .snapshots()
-                .map { snap ->
-                    snap.toObjects(CitizenRecord::class.java, ServerTimestampBehavior.ESTIMATE)
-                        .sortedBy { it.fullName.lowercase() }
-                }
-                .onEach { list -> syncCitizensToLocalSql(list) }
+                .map { snap -> snap.toPageResult(pageSize, CitizenRecord::class.java) }
+                .distinctUntilChanged { a, b -> a.items == b.items && a.hasMore == b.hasMore }
                 .logFirestoreErrors(OperationType.LIST, path, uid)
         )
     }
 
-    private suspend fun syncCitizensToLocalSql(items: List<CitizenRecord>) {
+    suspend fun fetchMoreCitizens(
+        afterDocument: DocumentSnapshot,
+        pageSize: Int = DEFAULT_PAGE_SIZE,
+    ): Result<PageResult<CitizenRecord>> {
+        val path = "citizens"
+        return try {
+            requireUserId()
+            val snap = citizensQuery()
+                .startAfter(afterDocument)
+                .limit((pageSize + 1).toLong())
+                .get()
+                .await()
+            Result.success(snap.toPageResult(pageSize, CitizenRecord::class.java))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.LIST, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun findCitizenByNik(nik: String): Result<CitizenRecord?> {
+        val path = "citizens"
+        return try {
+            requireUserId()
+            val cleanNik = nik.trim().take(20)
+            if (cleanNik.isBlank()) return Result.success(null)
+            val snap = db.collection(path)
+                .whereEqualTo("nik", cleanNik)
+                .limit(1)
+                .get()
+                .await()
+            val found = snap.documents.firstOrNull()
+                ?.toObject(CitizenRecord::class.java, ServerTimestampBehavior.ESTIMATE)
+            Result.success(found)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.LIST, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun cacheCitizens(items: List<CitizenRecord>, replace: Boolean) {
         val dao = localDao ?: return
         try {
-            dao.replaceCitizens(
-                items.map { c ->
-                    CachedCitizenEntity(
-                        id = c.id,
-                        nik = c.nik,
-                        fullName = c.fullName,
-                        gender = c.gender,
-                        lingkungan = c.lingkungan,
-                        rw = c.rw,
-                        rt = c.rt,
-                        phone = c.phone,
-                        updatedAtMillis = c.updatedAt?.toDate()?.time ?: System.currentTimeMillis(),
-                    )
-                }
-            )
+            val entities = items.map { c ->
+                CachedCitizenEntity(
+                    id = c.id,
+                    nik = c.nik,
+                    fullName = c.fullName,
+                    gender = c.gender,
+                    lingkungan = c.lingkungan,
+                    rw = c.rw,
+                    rt = c.rt,
+                    phone = c.phone,
+                    updatedAtMillis = c.updatedAt?.toDate()?.time ?: System.currentTimeMillis(),
+                )
+            }
+            if (replace) {
+                dao.replaceCitizens(entities)
+            } else if (entities.isNotEmpty()) {
+                dao.upsertCitizens(entities)
+            }
         } catch (_: Exception) {
             // Best-effort local SQL sync
         }
@@ -1439,8 +1797,16 @@ class LanteraRepository(
                 put("occupation", record.occupation.trim().take(80))
                 put("phone", record.phone.trim().take(30))
                 put("lingkungan", record.lingkungan.trim().ifBlank { "Cimenyan I" }.take(40))
-                put("rw", record.rw.trim().ifBlank { "001" }.take(10))
-                put("rt", record.rt.trim().ifBlank { "001" }.take(10))
+                val normRw = OfficialsCatalog.normalizeTerritoryCode(record.rw)
+                    .ifBlank { record.rw.trim() }
+                    .ifBlank { "001" }
+                    .take(10)
+                val normRt = OfficialsCatalog.normalizeTerritoryCode(record.rt)
+                    .ifBlank { record.rt.trim() }
+                    .ifBlank { "001" }
+                    .take(10)
+                put("rw", normRw)
+                put("rt", normRt)
                 put("addressDetail", record.addressDetail.trim().take(200))
                 put("notes", record.notes.trim().take(400))
                 put("updatedAt", FieldValue.serverTimestamp())
@@ -1497,5 +1863,10 @@ class LanteraRepository(
             localDao?.clearCitizens()
             localDao?.clearNotifications()
         } catch (_: Exception) {}
+    }
+
+    companion object {
+        const val DEFAULT_PAGE_SIZE = 25
+        const val OFFICIALS_LIMIT = 200L
     }
 }

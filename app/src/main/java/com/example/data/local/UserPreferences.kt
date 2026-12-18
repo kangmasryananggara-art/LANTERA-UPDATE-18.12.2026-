@@ -15,6 +15,7 @@ private val Context.lanteraDataStore by preferencesDataStore(name = "lantera_pre
 data class SavedLoginPrefs(
     val rememberMe: Boolean = false,
     val lastTab: String = "warga",
+    val savedUsername: String = "",
     val rtUsername: String = "",
     val rwUsername: String = "",
     val loaded: Boolean = false,
@@ -26,6 +27,7 @@ class UserPreferences(private val context: Context) {
     private val seenOwnerKey = stringPreferencesKey("seen_submission_owner")
     private val rememberMeKey = booleanPreferencesKey("login_remember_me")
     private val lastTabKey = stringPreferencesKey("login_last_tab")
+    private val savedUsernameKey = stringPreferencesKey("login_saved_username")
     private val savedRtUsernameKey = stringPreferencesKey("login_saved_rt_username")
     private val savedRwUsernameKey = stringPreferencesKey("login_saved_rw_username")
 
@@ -34,14 +36,32 @@ class UserPreferences(private val context: Context) {
 
     val savedLoginPrefs: Flow<SavedLoginPrefs> = context.lanteraDataStore.data
         .map { prefs ->
+            val legacyRt = prefs[savedRtUsernameKey].orEmpty()
+            val legacyRw = prefs[savedRwUsernameKey].orEmpty()
+            val unified = prefs[savedUsernameKey].orEmpty().ifBlank { legacyRt.ifBlank { legacyRw } }
             SavedLoginPrefs(
                 rememberMe = prefs[rememberMeKey] ?: false,
                 lastTab = prefs[lastTabKey] ?: "warga",
-                rtUsername = prefs[savedRtUsernameKey].orEmpty(),
-                rwUsername = prefs[savedRwUsernameKey].orEmpty(),
+                savedUsername = unified,
+                rtUsername = legacyRt,
+                rwUsername = legacyRw,
                 loaded = true,
             )
         }
+
+    suspend fun saveLoginUsername(rememberMe: Boolean, username: String) {
+        context.lanteraDataStore.edit { prefs ->
+            prefs[rememberMeKey] = rememberMe
+            if (rememberMe) {
+                val cleanUser = username.trim().take(60)
+                if (cleanUser.isNotBlank()) prefs[savedUsernameKey] = cleanUser
+            } else {
+                prefs.remove(savedUsernameKey)
+                prefs.remove(savedRtUsernameKey)
+                prefs.remove(savedRwUsernameKey)
+            }
+        }
+    }
 
     suspend fun saveLoginPrefs(rememberMe: Boolean, tab: String, username: String) {
         context.lanteraDataStore.edit { prefs ->
@@ -49,11 +69,13 @@ class UserPreferences(private val context: Context) {
             prefs[lastTabKey] = tab.lowercase()
             if (rememberMe) {
                 val cleanUser = username.trim().take(60)
+                if (cleanUser.isNotBlank()) prefs[savedUsernameKey] = cleanUser
                 when (tab.lowercase()) {
                     "rt" -> if (cleanUser.isNotBlank()) prefs[savedRtUsernameKey] = cleanUser
                     "rw" -> if (cleanUser.isNotBlank()) prefs[savedRwUsernameKey] = cleanUser
                 }
             } else {
+                prefs.remove(savedUsernameKey)
                 prefs.remove(savedRtUsernameKey)
                 prefs.remove(savedRwUsernameKey)
             }
@@ -63,6 +85,7 @@ class UserPreferences(private val context: Context) {
     suspend fun clearSavedLoginUsernames() {
         context.lanteraDataStore.edit { prefs ->
             prefs[rememberMeKey] = false
+            prefs.remove(savedUsernameKey)
             prefs.remove(savedRtUsernameKey)
             prefs.remove(savedRwUsernameKey)
         }

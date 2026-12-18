@@ -32,6 +32,13 @@ service cloud.firestore {
       return isSignedIn() && request.auth.uid == userId;
     }
 
+    function matchesAuthEmail(email) {
+      return !('email' in request.auth.token) ||
+        !(request.auth.token.email is string) ||
+        request.auth.token.email.size() < 3 ||
+        email.lower() == request.auth.token.email.lower();
+    }
+
     // Primary admin locked strictly to verified official Kelurahan Mekarsari Gmail
     function isPrimaryAdmin() {
       return isSignedIn() &&
@@ -62,20 +69,37 @@ service cloud.firestore {
         exists(/databases/$(database)/documents/supervisors/$(request.auth.uid));
     }
 
+    // Mutual exclusivity helpers evaluated against post-batch state
+    function hasNoStaffRoleAfter(userId) {
+      return !existsAfter(/databases/$(database)/documents/staffRoles/$(userId));
+    }
+
+    function hasNoAdminAfter(userId) {
+      return !existsAfter(/databases/$(database)/documents/admins/$(userId));
+    }
+
+    function hasNoFrontOfficeAfter(userId) {
+      return !existsAfter(/databases/$(database)/documents/frontOffices/$(userId));
+    }
+
+    function hasNoSupervisorAfter(userId) {
+      return !existsAfter(/databases/$(database)/documents/supervisors/$(userId));
+    }
+
     function isFrontOfficeSubmission(sub) {
-      return 'createdByRole' in sub && sub.createdByRole == 'front_office';
+      return sub.get('createdByRole', '') == 'front_office';
     }
 
     function canFrontOfficeProcessSubmission(sub) {
       return isFrontOffice() &&
         !isFrontOfficeSubmission(sub) &&
-        'rtVerified' in sub && sub.rtVerified == true &&
-        'rwVerified' in sub && sub.rwVerified == true;
+        sub.get('rtVerified', false) == true &&
+        sub.get('rwVerified', false) == true;
     }
 
     function canFrontOfficeReadSubmission(sub) {
       return isFrontOffice() && (
-        (!isFrontOfficeSubmission(sub) && 'rtVerified' in sub && sub.rtVerified == true && 'rwVerified' in sub && sub.rwVerified == true) ||
+        (!isFrontOfficeSubmission(sub) && sub.get('rtVerified', false) == true && sub.get('rwVerified', false) == true) ||
         (isFrontOfficeSubmission(sub) && sub.userId == request.auth.uid)
       );
     }
@@ -94,29 +118,60 @@ service cloud.firestore {
       return get(/databases/$(database)/documents/staffRoles/$(request.auth.uid)).data;
     }
 
+    function isStaffRoleDataActiveRt(sr) {
+      return sr.active == true &&
+        sr.role == 'rt' &&
+        sr.rw is string && sr.rw.size() >= 1 &&
+        sr.rt is string && sr.rt.size() >= 1;
+    }
+
+    function isStaffRoleDataActiveRw(sr) {
+      return sr.active == true &&
+        sr.role == 'rw' &&
+        sr.rw is string && sr.rw.size() >= 1;
+    }
+
+    function isStaffRoleDataActive(sr) {
+      return isStaffRoleDataActiveRt(sr) || isStaffRoleDataActiveRw(sr);
+    }
+
     function isActiveRt() {
-      return hasStaffRole() &&
-        staffRoleData().active == true &&
-        staffRoleData().role == 'rt';
+      return hasStaffRole() && isStaffRoleDataActiveRt(staffRoleData());
     }
 
     function isActiveRw() {
-      return hasStaffRole() &&
-        staffRoleData().active == true &&
-        staffRoleData().role == 'rw';
+      return hasStaffRole() && isStaffRoleDataActiveRw(staffRoleData());
     }
 
-    function canStaffReadSubmission(sub) {
-      return !isFrontOfficeSubmission(sub) && (
-        (isActiveRt() && sub.rw == staffRoleData().rw && sub.rt == staffRoleData().rt) ||
-        (isActiveRw() && sub.rw == staffRoleData().rw && 'rtVerified' in sub && sub.rtVerified == true)
+    function hasActiveRtRwRole() {
+      return hasStaffRole() && isStaffRoleDataActive(staffRoleData());
+    }
+
+    function canStaffRoleDataRead(sr, sub) {
+      return sr.active == true && (
+        (sr.role == 'rt' && sub.rw == sr.rw && sub.rt == sr.rt) ||
+        (sr.role == 'rw' && sub.rw == sr.rw && sub.get('rtVerified', false) == true)
       );
     }
 
-    function canStaffOrFrontOfficeReadSubmission(sub) {
-      return canStaffReadSubmission(sub) ||
+    function canStaffReadSubmission(sub) {
+      return !isFrontOfficeSubmission(sub) &&
+        hasStaffRole() &&
+        canStaffRoleDataRead(staffRoleData(), sub);
+    }
+
+    // Note: Demoted Front Office users lose read access to FO-created citizen PII submissions
+    function canReadSubmissionDoc(sub) {
+      return (!isFrontOfficeSubmission(sub) && sub.userId == request.auth.uid) ||
+        isAdmin() ||
         canFrontOfficeReadSubmission(sub) ||
-        canSupervisorReadSubmission(sub);
+        canSupervisorReadSubmission(sub) ||
+        canStaffReadSubmission(sub);
+    }
+
+    function canReadParentSubmission(submissionId) {
+      let p = /databases/$(database)/documents/submissions/$(submissionId);
+      return exists(p) && canReadSubmissionDoc(get(p).data);
     }
 
     function isOptString(data, field, maxLen) {
@@ -263,20 +318,23 @@ service cloud.firestore {
         isValidTimestamp(data.updatedAt);
     }
 
+    function matchesClaimInvite(beforeInv, afterInv, data) {
+      return beforeInv.claimed == false &&
+        afterInv.claimed == true &&
+        afterInv.get('claimedBy', '') == request.auth.uid &&
+        data.role == beforeInv.role &&
+        data.kodeWilayah == beforeInv.kodeWilayah &&
+        data.rw == beforeInv.rw &&
+        data.rt == beforeInv.rt &&
+        data.name == beforeInv.name &&
+        data.jabatan == beforeInv.jabatan;
+    }
+
     function isValidSelfClaimInvite(inviteId, data) {
       let invPath = /databases/$(database)/documents/officialInvites/$(inviteId);
       return exists(invPath) &&
         existsAfter(invPath) &&
-        get(invPath).data.claimed == false &&
-        getAfter(invPath).data.claimed == true &&
-        'claimedBy' in getAfter(invPath).data &&
-        getAfter(invPath).data.claimedBy == request.auth.uid &&
-        data.role == get(invPath).data.role &&
-        data.kodeWilayah == get(invPath).data.kodeWilayah &&
-        data.rw == get(invPath).data.rw &&
-        data.rt == get(invPath).data.rt &&
-        data.name == get(invPath).data.name &&
-        data.jabatan == get(invPath).data.jabatan;
+        matchesClaimInvite(get(invPath).data, getAfter(invPath).data, data);
     }
 
     function isValidSelfClaim(userId, data) {
@@ -319,33 +377,8 @@ service cloud.firestore {
         isValidTimestamp(data.updatedAt);
     }
 
-    function isValidSubmission(data) {
-      return data.keys().hasAll([
-          'userId', 'trackingCode', 'serviceCode', 'serviceName', 'status',
-          'applicantName', 'applicantEmail', 'applicantWhatsapp', 'nik',
-          'lingkungan', 'rw', 'rt', 'purpose', 'formData', 'attachmentSlots',
-          'statusHistory', 'statementAccepted', 'printCount', 'createdAt', 'updatedAt'
-        ]) &&
-        data.keys().hasOnly([
-          'userId', 'trackingCode', 'serviceCode', 'serviceName', 'domicileSubtype',
-          'status', 'applicantName', 'applicantEmail', 'applicantWhatsapp', 'nik',
-          'lingkungan', 'rw', 'rt', 'purpose', 'formData', 'attachmentSlots',
-          'statusHistory', 'letterNumber', 'adminNote', 'statementAccepted',
-          'printCount', 'lastPrintedAt',
-          'rtVerified', 'rtVerifiedBy', 'rtVerifiedAt', 'rtNote', 'rtStatementAccepted',
-          'rwVerified', 'rwVerifiedBy', 'rwVerifiedAt', 'rwNote', 'rwStatementAccepted',
-          'bypassedByAdmin', 'bypassReason', 'bypassedBy', 'bypassedAt',
-          'createdByRole', 'createdByName',
-          'createdAt', 'updatedAt'
-        ]) &&
-        data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
-        data.trackingCode is string && data.trackingCode.size() >= 4 && data.trackingCode.size() <= 40 &&
-        data.serviceCode is string && isValidServiceCode(data.serviceCode) &&
-        data.serviceName is string && data.serviceName.size() >= 3 && data.serviceName.size() <= 140 &&
-        isOptString(data, 'domicileSubtype', 30) &&
-        data.status is string && isValidStatus(data.status) &&
-        data.applicantName is string && data.applicantName.size() >= 2 && data.applicantName.size() <= 120 &&
-        data.applicantEmail is string && data.applicantEmail.size() >= 3 && data.applicantEmail.size() <= 150 &&
+    function isValidSubmissionEditableFields(data) {
+      return data.applicantName is string && data.applicantName.size() >= 2 && data.applicantName.size() <= 120 &&
         data.applicantWhatsapp is string && data.applicantWhatsapp.size() >= 6 && data.applicantWhatsapp.size() <= 30 &&
         data.nik is string && data.nik.size() <= 20 &&
         data.lingkungan is string && data.lingkungan.size() <= 40 &&
@@ -353,33 +386,217 @@ service cloud.firestore {
         data.rt is string && data.rt.size() <= 10 &&
         data.purpose is string && data.purpose.size() <= 300 &&
         data.formData is map && data.formData.size() <= 50 &&
+        data.statusHistory is list && data.statusHistory.size() >= 1 && data.statusHistory.size() <= 40 &&
+        isOptString(data, 'domicileSubtype', 30) &&
+        isOptString(data, 'letterNumber', 80) &&
+        isOptString(data, 'adminNote', 500);
+    }
+
+    function isValidSubmissionCreate(data) {
+      return data.keys().hasAll([
+          'userId', 'trackingCode', 'serviceCode', 'serviceName', 'status',
+          'applicantName', 'applicantEmail', 'applicantWhatsapp', 'nik',
+          'lingkungan', 'rw', 'rt', 'purpose', 'formData', 'attachmentSlots',
+          'statusHistory', 'statementAccepted', 'printCount', 'createdByRole',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'userId', 'trackingCode', 'serviceCode', 'serviceName', 'domicileSubtype',
+          'status', 'applicantName', 'applicantEmail', 'applicantWhatsapp', 'nik',
+          'lingkungan', 'rw', 'rt', 'purpose', 'formData', 'attachmentSlots',
+          'statusHistory', 'statementAccepted', 'printCount',
+          'rtVerified', 'rwVerified', 'rtStatementAccepted', 'rwStatementAccepted',
+          'bypassedByAdmin', 'createdByRole', 'createdByName',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.userId == request.auth.uid &&
+        data.trackingCode is string && data.trackingCode.size() >= 4 && data.trackingCode.size() <= 40 &&
+        data.serviceCode is string && isValidServiceCode(data.serviceCode) &&
+        data.serviceName is string && data.serviceName.size() >= 3 && data.serviceName.size() <= 140 &&
+        data.applicantEmail is string && data.applicantEmail.size() >= 3 && data.applicantEmail.size() <= 150 &&
         data.attachmentSlots is list && data.attachmentSlots.size() <= 8 &&
         (data.attachmentSlots.size() == 0 || data.attachmentSlots[0] is string) &&
-        data.statusHistory is list && data.statusHistory.size() >= 1 && data.statusHistory.size() <= 40 &&
+        data.statusHistory.size() == 1 &&
         data.statusHistory[0] is map &&
-        isOptString(data, 'letterNumber', 80) &&
-        isOptString(data, 'adminNote', 500) &&
-        data.statementAccepted is bool &&
-        data.printCount is int && data.printCount >= 0 && data.printCount <= 10000 &&
-        isOptTimestamp(data, 'lastPrintedAt') &&
-        isOptBool(data, 'rtVerified') &&
-        isOptString(data, 'rtVerifiedBy', 120) &&
-        isOptTimestamp(data, 'rtVerifiedAt') &&
-        isOptString(data, 'rtNote', 400) &&
-        isOptBool(data, 'rtStatementAccepted') &&
-        isOptBool(data, 'rwVerified') &&
-        isOptString(data, 'rwVerifiedBy', 120) &&
-        isOptTimestamp(data, 'rwVerifiedAt') &&
-        isOptString(data, 'rwNote', 400) &&
-        isOptBool(data, 'rwStatementAccepted') &&
-        isOptBool(data, 'bypassedByAdmin') &&
-        isOptString(data, 'bypassReason', 400) &&
-        isOptString(data, 'bypassedBy', 120) &&
-        isOptTimestamp(data, 'bypassedAt') &&
-        (!('createdByRole' in data) || data.createdByRole in ['warga', 'front_office']) &&
+        data.statementAccepted == true &&
+        data.printCount == 0 &&
+        data.get('rtVerified', true) == false &&
+        data.get('rwVerified', true) == false &&
+        data.get('rtStatementAccepted', true) == false &&
+        data.get('rwStatementAccepted', true) == false &&
+        data.get('bypassedByAdmin', true) == false &&
         isOptString(data, 'createdByName', 120) &&
         isValidTimestamp(data.createdAt) &&
-        isValidTimestamp(data.updatedAt);
+        isValidTimestamp(data.updatedAt) &&
+        isValidSubmissionEditableFields(data);
+    }
+
+    function isValidPrintUpdate(d, e, changed) {
+      return changed.hasAny(['printCount']) &&
+        e.status in ['DISETUJUI', 'SELESAI'] &&
+        changed.hasOnly(['printCount', 'lastPrintedAt', 'updatedAt']) &&
+        d.printCount is int &&
+        d.printCount == e.printCount + 1 &&
+        isOptTimestamp(d, 'lastPrintedAt') &&
+        (isAdmin() || canFrontOfficeReadSubmission(e) || canSupervisorReadSubmission(e));
+    }
+
+    function isValidRtUpdate(d, e, changed, isFo) {
+      return !isFo &&
+        e.status == 'MENUNGGU_RT' &&
+        d.status in ['MENUNGGU_RW', 'DITOLAK'] &&
+        changed.hasAny(['rtVerified', 'rtNote']) &&
+        hasStaffRole() &&
+        isValidRtStaffMatch(staffRoleData(), d, e, changed);
+    }
+
+    function isValidRtStaffMatch(sr, d, e, changed) {
+      return sr.active == true &&
+        sr.role == 'rt' &&
+        e.rw == sr.rw &&
+        e.rt == sr.rt && (
+          (d.status == 'MENUNGGU_RW' &&
+            d.rtVerified == true &&
+            d.rtStatementAccepted == true &&
+            changed.hasOnly([
+              'status', 'rtVerified', 'rtVerifiedBy', 'rtVerifiedAt',
+              'rtNote', 'rtStatementAccepted', 'statusHistory', 'updatedAt'
+            ])) ||
+          (d.status == 'DITOLAK' &&
+            d.rtVerified == false &&
+            'rtNote' in d && d.rtNote is string && d.rtNote.size() >= 3 &&
+            changed.hasOnly([
+              'status', 'rtVerified', 'rtVerifiedBy', 'rtVerifiedAt',
+              'rtNote', 'adminNote', 'statusHistory', 'updatedAt'
+            ]))
+        ) &&
+        d.statusHistory is list && d.statusHistory.size() >= 1 && d.statusHistory.size() <= 40 &&
+        isOptString(d, 'rtVerifiedBy', 120) &&
+        isOptTimestamp(d, 'rtVerifiedAt') &&
+        isOptString(d, 'rtNote', 400) &&
+        isOptBool(d, 'rtStatementAccepted') &&
+        isOptString(d, 'adminNote', 500);
+    }
+
+    function isValidRwUpdate(d, e, changed, isFo) {
+      return !isFo &&
+        e.status == 'MENUNGGU_RW' &&
+        d.status in ['MENUNGGU', 'DITOLAK'] &&
+        changed.hasAny(['rwVerified', 'rwNote']) &&
+        e.get('rtVerified', false) == true &&
+        hasStaffRole() &&
+        isValidRwStaffMatch(staffRoleData(), d, e, changed);
+    }
+
+    function isValidRwStaffMatch(sr, d, e, changed) {
+      return sr.active == true &&
+        sr.role == 'rw' &&
+        e.rw == sr.rw && (
+          (d.status == 'MENUNGGU' &&
+            d.rwVerified == true &&
+            d.rwStatementAccepted == true &&
+            changed.hasOnly([
+              'status', 'rwVerified', 'rwVerifiedBy', 'rwVerifiedAt',
+              'rwNote', 'rwStatementAccepted', 'statusHistory', 'updatedAt'
+            ])) ||
+          (d.status == 'DITOLAK' &&
+            d.rwVerified == false &&
+            'rwNote' in d && d.rwNote is string && d.rwNote.size() >= 3 &&
+            changed.hasOnly([
+              'status', 'rwVerified', 'rwVerifiedBy', 'rwVerifiedAt',
+              'rwNote', 'adminNote', 'statusHistory', 'updatedAt'
+            ]))
+        ) &&
+        d.statusHistory is list && d.statusHistory.size() >= 1 && d.statusHistory.size() <= 40 &&
+        isOptString(d, 'rwVerifiedBy', 120) &&
+        isOptTimestamp(d, 'rwVerifiedAt') &&
+        isOptString(d, 'rwNote', 400) &&
+        isOptBool(d, 'rwStatementAccepted') &&
+        isOptString(d, 'adminNote', 500);
+    }
+
+    function isValidAdminBypassUpdate(d, e, changed, isFo) {
+      return !isFo &&
+        changed.hasAny(['bypassedByAdmin']) &&
+        e.status in ['MENUNGGU_RT', 'MENUNGGU_RW'] &&
+        d.status == 'MENUNGGU' &&
+        d.rtVerified == true &&
+        d.rwVerified == true &&
+        d.bypassedByAdmin == true &&
+        changed.hasOnly([
+          'status',
+          'rtVerified', 'rtVerifiedBy', 'rtVerifiedAt', 'rtNote', 'rtStatementAccepted',
+          'rwVerified', 'rwVerifiedBy', 'rwVerifiedAt', 'rwNote', 'rwStatementAccepted',
+          'bypassedByAdmin', 'bypassReason', 'bypassedBy', 'bypassedAt',
+          'statusHistory', 'updatedAt'
+        ]) &&
+        isAdmin() &&
+        'bypassReason' in d && d.bypassReason is string &&
+        d.bypassReason.size() >= 3 && d.bypassReason.size() <= 400 &&
+        isOptString(d, 'bypassedBy', 120) &&
+        isOptTimestamp(d, 'bypassedAt') &&
+        isOptString(d, 'rtVerifiedBy', 120) &&
+        isOptTimestamp(d, 'rtVerifiedAt') &&
+        isOptString(d, 'rtNote', 400) &&
+        isOptBool(d, 'rtStatementAccepted') &&
+        isOptString(d, 'rwVerifiedBy', 120) &&
+        isOptTimestamp(d, 'rwVerifiedAt') &&
+        isOptString(d, 'rwNote', 400) &&
+        isOptBool(d, 'rwStatementAccepted') &&
+        d.statusHistory is list && d.statusHistory.size() >= 1 && d.statusHistory.size() <= 40;
+    }
+
+    function isValidStaffProcessUpdate(d, e, changed, isFo) {
+      return changed.hasOnly([
+          'status', 'adminNote', 'letterNumber', 'statusHistory',
+          'applicantName', 'applicantWhatsapp', 'nik', 'lingkungan',
+          'rw', 'rt', 'purpose', 'domicileSubtype', 'formData',
+          'updatedAt'
+        ]) && (
+          (isAdmin() && (
+            (isFo &&
+              d.status in ['MENUNGGU_SUPERVISOR', 'DIPROSES', 'DISETUJUI', 'SELESAI', 'DITOLAK']) ||
+            (!isFo &&
+              isValidStatus(d.status) &&
+              d.status != 'MENUNGGU_SUPERVISOR' &&
+              (!(e.status in ['MENUNGGU_RT', 'MENUNGGU_RW']) ||
+                d.status in [e.status, 'DITOLAK']))
+          )) ||
+          (!isFo &&
+            e.get('rtVerified', false) == true &&
+            e.get('rwVerified', false) == true &&
+            e.status in ['MENUNGGU', 'DIPROSES', 'DISETUJUI'] &&
+            d.status in ['MENUNGGU', 'DIPROSES', 'DISETUJUI', 'SELESAI', 'DITOLAK'] &&
+            isFrontOffice()) ||
+          (isFo &&
+            e.status in ['MENUNGGU_SUPERVISOR', 'DIPROSES', 'DISETUJUI'] &&
+            d.status in ['MENUNGGU_SUPERVISOR', 'DIPROSES', 'DISETUJUI', 'SELESAI', 'DITOLAK'] &&
+            isSupervisor())
+        ) && (
+          !changed.hasAny([
+            'adminNote', 'letterNumber', 'statusHistory',
+            'applicantName', 'applicantWhatsapp', 'nik', 'lingkungan',
+            'rw', 'rt', 'purpose', 'domicileSubtype', 'formData'
+          ]) || isValidSubmissionEditableFields(d)
+        );
+    }
+
+    function canUpdateSubmission(d, e) {
+      let changed = d.diff(e).affectedKeys();
+      let isFo = e.get('createdByRole', '') == 'front_office';
+      return d.userId == e.userId &&
+        d.trackingCode == e.trackingCode &&
+        d.serviceCode == e.serviceCode &&
+        d.createdAt == e.createdAt &&
+        d.get('createdByRole', '') == e.get('createdByRole', '') &&
+        d.get('createdByName', '') == e.get('createdByName', '') &&
+        isValidTimestamp(d.updatedAt) && (
+          isValidPrintUpdate(d, e, changed) ||
+          isValidRtUpdate(d, e, changed, isFo) ||
+          isValidRwUpdate(d, e, changed, isFo) ||
+          isValidAdminBypassUpdate(d, e, changed, isFo) ||
+          isValidStaffProcessUpdate(d, e, changed, isFo)
+        );
     }
 
     function isValidAttachment(data) {
@@ -391,6 +608,20 @@ service cloud.firestore {
         data.mimeType is string && data.mimeType.size() >= 3 && data.mimeType.size() <= 50 &&
         data.base64Data is string && data.base64Data.size() >= 16 && data.base64Data.size() <= 480000 &&
         isValidTimestamp(data.createdAt);
+    }
+
+    function isValidAttachmentParentDoc(parent, slotId) {
+      return parent.userId == request.auth.uid &&
+        (!isFrontOfficeSubmission(parent) || isFrontOffice()) &&
+        slotId in parent.attachmentSlots &&
+        parent.status in ['MENUNGGU_RT', 'MENUNGGU_SUPERVISOR'];
+    }
+
+    function isValidAttachmentParent(submissionId, slotId) {
+      let p = /databases/$(database)/documents/submissions/$(submissionId);
+      return exists(p)
+        ? isValidAttachmentParentDoc(get(p).data, slotId)
+        : (existsAfter(p) && isValidAttachmentParentDoc(getAfter(p).data, slotId));
     }
 
     function isValidCitizen(data) {
@@ -425,14 +656,15 @@ service cloud.firestore {
 
     // --- Collection Rules ---
 
-    // 1. User Profiles (PII isolated to owner or admin; no self-role-escalation)
+    // 1. User Profiles (PII isolated to owner or admin; email bound on create; no self-role-escalation)
     match /users/{userId} {
       allow get: if isSignedIn() && isValidId(userId) && (isOwner(userId) || isAdmin());
-      allow list: if isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && isAdmin();
       allow create: if isSignedIn() && isValidId(userId) &&
         isValidUserProfile(incoming()) &&
         isOwner(userId) &&
         incoming().userId == request.auth.uid &&
+        matchesAuthEmail(incoming().email) &&
         (incoming().role == 'warga' || (incoming().role == 'admin' && isPrimaryAdmin()));
       allow update: if isSignedIn() && isValidId(userId) &&
         isValidUserProfile(incoming()) &&
@@ -450,7 +682,7 @@ service cloud.firestore {
           // Action: Primary admin updates any user role
           (isPrimaryAdmin() &&
             incoming().diff(existing()).affectedKeys().hasOnly(['role', 'updatedAt'])) ||
-          // Action: Admin updates non-admin RT/RW/warga display label
+          // Action: Admin updates non-privileged RT/RW/warga display label
           (isAdmin() &&
             existing().role != 'admin' &&
             existing().role != 'front_office' &&
@@ -461,56 +693,65 @@ service cloud.firestore {
       allow delete: if isSignedIn() && isValidId(userId) && isPrimaryAdmin();
     }
 
-    // 2. Delegated Admin Grants (exclusively managed by primary admin)
+    // 2. Delegated Admin Grants (exclusively managed by primary admin, mutually exclusive with other staff roles)
     match /admins/{userId} {
       allow get: if isSignedIn() && isValidId(userId) && (isOwner(userId) || isPrimaryAdmin());
       allow list: if isSignedIn() && isPrimaryAdmin();
       allow create: if isSignedIn() && isValidId(userId) &&
+        isPrimaryAdmin() &&
         isValidAdminGrant(incoming()) &&
         incoming().userId == userId &&
         incoming().addedBy == request.auth.uid &&
-        isPrimaryAdmin();
+        hasNoStaffRoleAfter(userId) &&
+        hasNoFrontOfficeAfter(userId) &&
+        hasNoSupervisorAfter(userId);
       allow update: if isSignedIn() && isValidId(userId) &&
+        isPrimaryAdmin() &&
         isValidAdminGrant(incoming()) &&
         incoming().userId == existing().userId &&
         incoming().createdAt == existing().createdAt &&
-        isPrimaryAdmin() &&
         incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email']);
       allow delete: if isSignedIn() && isValidId(userId) && isPrimaryAdmin();
     }
 
-    // 2b. Front Office Grants (limited verification & print role, managed solely by primary admin)
+    // 2b. Front Office Grants (exclusively managed by primary admin, mutually exclusive with other staff roles)
     match /frontOffices/{userId} {
-      allow get: if isSignedIn() && isValidId(userId) && (isOwner(userId) || isAdmin());
-      allow list: if isSignedIn() && isAdmin();
+      allow get: if isSignedIn() && isValidId(userId) && (isOwner(userId) || isPrimaryAdmin());
+      allow list: if isSignedIn() && isPrimaryAdmin();
       allow create: if isSignedIn() && isValidId(userId) &&
+        isPrimaryAdmin() &&
         isValidAdminGrant(incoming()) &&
         incoming().userId == userId &&
         incoming().addedBy == request.auth.uid &&
-        isPrimaryAdmin();
+        hasNoStaffRoleAfter(userId) &&
+        hasNoAdminAfter(userId) &&
+        hasNoSupervisorAfter(userId);
       allow update: if isSignedIn() && isValidId(userId) &&
+        isPrimaryAdmin() &&
         isValidAdminGrant(incoming()) &&
         incoming().userId == existing().userId &&
         incoming().createdAt == existing().createdAt &&
-        isPrimaryAdmin() &&
         incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email']);
       allow delete: if isSignedIn() && isValidId(userId) && isPrimaryAdmin();
     }
 
-    // 2c. Supervisor Grants (direct manager of Front Office, managed solely by primary admin)
+    // 2c. Supervisor Grants (exclusively managed by primary admin, mutually exclusive with other staff roles)
     match /supervisors/{userId} {
-      allow get: if isSignedIn() && isValidId(userId) && (isOwner(userId) || isAdmin());
-      allow list: if isSignedIn() && isAdmin();
+      allow get: if isSignedIn() && isValidId(userId) && (isOwner(userId) || isPrimaryAdmin());
+      allow list: if isSignedIn() && isPrimaryAdmin();
       allow create: if isSignedIn() && isValidId(userId) &&
+        isPrimaryAdmin() &&
         isValidAdminGrant(incoming()) &&
         incoming().userId == userId &&
         incoming().addedBy == request.auth.uid &&
-        isPrimaryAdmin();
+        hasNoStaffRoleAfter(userId) &&
+        hasNoAdminAfter(userId) &&
+        hasNoFrontOfficeAfter(userId);
       allow update: if isSignedIn() && isValidId(userId) &&
+        isPrimaryAdmin() &&
         isValidAdminGrant(incoming()) &&
         incoming().userId == existing().userId &&
         incoming().createdAt == existing().createdAt &&
-        isPrimaryAdmin() &&
         incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email']);
       allow delete: if isSignedIn() && isValidId(userId) && isPrimaryAdmin();
     }
@@ -520,16 +761,16 @@ service cloud.firestore {
       allow get: if isSignedIn() && isValidId(kodeWilayah) && isAdmin();
       allow list: if isSignedIn() && isAdmin();
       allow create: if isSignedIn() && isValidId(kodeWilayah) &&
+        isAdmin() &&
         isValidOfficialRecord(incoming()) &&
-        incoming().kodeWilayah == kodeWilayah &&
-        isAdmin();
+        incoming().kodeWilayah == kodeWilayah;
       allow update: if isSignedIn() && isValidId(kodeWilayah) &&
+        isAdmin() &&
         isValidOfficialRecord(incoming()) &&
         incoming().kodeWilayah == existing().kodeWilayah &&
         incoming().role == existing().role &&
         incoming().rw == existing().rw &&
-        incoming().rt == existing().rt &&
-        isAdmin();
+        incoming().rt == existing().rt;
       allow delete: if isSignedIn() && isValidId(kodeWilayah) && isAdmin();
     }
 
@@ -540,14 +781,14 @@ service cloud.firestore {
         isAdmin() ||
         (!isFrontOffice() && !isSupervisor() && resource != null && (
           existing().claimed == false ||
-          ('claimedBy' in existing() && existing().claimedBy == request.auth.uid)
+          existing().get('claimedBy', '') == request.auth.uid
         ))
       );
       allow create: if isSignedIn() && isValidInviteId(inviteId) &&
+        isAdmin() &&
         isValidOfficialInvite(incoming()) &&
         incoming().claimed == false &&
-        incoming().createdBy == request.auth.uid &&
-        isAdmin();
+        incoming().createdBy == request.auth.uid;
       allow update: if isSignedIn() && isValidInviteId(inviteId) &&
         isValidOfficialInvite(incoming()) && (
           isAdmin() ||
@@ -561,8 +802,7 @@ service cloud.firestore {
             isValidTimestamp(incoming().claimedAt) &&
             incoming().diff(existing()).affectedKeys().hasOnly(['claimed', 'claimedBy', 'claimedAt']) &&
             existsAfter(/databases/$(database)/documents/staffRoles/$(request.auth.uid)) &&
-            'inviteId' in getAfter(/databases/$(database)/documents/staffRoles/$(request.auth.uid)).data &&
-            getAfter(/databases/$(database)/documents/staffRoles/$(request.auth.uid)).data.inviteId == inviteId)
+            getAfter(/databases/$(database)/documents/staffRoles/$(request.auth.uid)).data.get('inviteId', '') == inviteId)
         );
       allow delete: if isSignedIn() && isValidInviteId(inviteId) && isAdmin();
     }
@@ -573,14 +813,17 @@ service cloud.firestore {
       allow list: if isSignedIn() && isAdmin();
       allow create: if isSignedIn() && isValidId(userId) &&
         isValidStaffRole(incoming()) &&
-        incoming().userId == userId && (
+        incoming().userId == userId &&
+        hasNoAdminAfter(userId) &&
+        hasNoFrontOfficeAfter(userId) &&
+        hasNoSupervisorAfter(userId) && (
           (isAdmin() && incoming().assignedBy == request.auth.uid) ||
           isValidSelfClaim(userId, incoming())
         );
       allow update: if isSignedIn() && isValidId(userId) &&
         isValidStaffRole(incoming()) &&
         incoming().userId == existing().userId && (
-          isAdmin() ||
+          (isAdmin() && hasNoAdminAfter(userId) && hasNoFrontOfficeAfter(userId) && hasNoSupervisorAfter(userId)) ||
           isValidSelfClaim(userId, incoming()) ||
           // Action: Active staff owner records own login timestamp & strictly increments loginCount by 1
           (isOwner(userId) &&
@@ -591,21 +834,21 @@ service cloud.firestore {
             isValidTimestamp(incoming().lastLoginAt) &&
             'loginCount' in incoming() &&
             incoming().loginCount is int &&
-            incoming().loginCount == (('loginCount' in existing() ? existing().loginCount : 0) + 1))
+            incoming().loginCount == (existing().get('loginCount', 0) + 1))
         );
       allow delete: if isSignedIn() && isValidId(userId) && isAdmin();
     }
 
-    // 6. Office Settings (non-PII metadata readable by signed-in users, editable by admins)
+    // 6. Office Settings (non-PII metadata readable by signed-in users via exact doc get, editable by admins)
     match /settings/{settingId} {
       allow get: if isSignedIn() && settingId == 'office';
-      allow list: if isSignedIn() && isAdmin();
+      allow list: if false;
       allow create: if isSignedIn() && settingId == 'office' &&
-        isValidOfficeSettings(incoming()) &&
-        isAdmin();
-      allow update: if isSignedIn() && settingId == 'office' &&
-        isValidOfficeSettings(incoming()) &&
         isAdmin() &&
+        isValidOfficeSettings(incoming());
+      allow update: if isSignedIn() && settingId == 'office' &&
+        isAdmin() &&
+        isValidOfficeSettings(incoming()) &&
         incoming().diff(existing()).affectedKeys().hasOnly([
           'officeName', 'officeAddress', 'officePhone', 'officeEmail',
           'officeWebsite', 'serviceHours', 'signerTitleLine1', 'signerTitleLine2',
@@ -614,221 +857,51 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    // 7. Letter Submissions (Warga own -> RT verifies -> RW verifies -> Admin processes or bypasses)
+    // 7. Letter Submissions (Warga -> RT -> RW -> Front Office/Admin; Front Office -> Supervisor)
     match /submissions/{submissionId} {
-      allow get: if isSignedIn() && isValidId(submissionId) && (
-        existing().userId == request.auth.uid ||
-        isAdmin() ||
-        canFrontOfficeReadSubmission(existing()) ||
-        canSupervisorReadSubmission(existing()) ||
-        canStaffReadSubmission(existing())
-      );
+      allow get: if isSignedIn() && isValidId(submissionId) && canReadSubmissionDoc(existing());
       allow list: if isSignedIn() && (
-        resource.data.userId == request.auth.uid ||
+        (resource.data.userId == request.auth.uid && resource.data.createdByRole == 'warga') ||
+        (isFrontOffice() && resource.data.userId == request.auth.uid) ||
         isAdmin() ||
         (isFrontOffice() && resource.data.rtVerified == true && resource.data.rwVerified == true) ||
         (isSupervisor() && resource.data.createdByRole == 'front_office') ||
-        (isActiveRt() && resource.data.rw == staffRoleData().rw && resource.data.rt == staffRoleData().rt) ||
+        (isActiveRt() && resource.data.rw == staffRoleData().rw && resource.data.rt == staffRoleData().rt && resource.data.createdByRole == 'warga') ||
         (isActiveRw() && resource.data.rw == staffRoleData().rw && resource.data.rtVerified == true)
       );
       allow create: if isSignedIn() && isValidId(submissionId) &&
-        isValidSubmission(incoming()) &&
-        incoming().userId == request.auth.uid &&
-        incoming().printCount == 0 &&
-        incoming().statementAccepted == true &&
-        incoming().rtVerified == false &&
-        incoming().rwVerified == false &&
-        incoming().rtStatementAccepted == false &&
-        incoming().rwStatementAccepted == false &&
-        incoming().bypassedByAdmin == false &&
-        !('letterNumber' in incoming()) &&
-        !('adminNote' in incoming()) &&
-        !('lastPrintedAt' in incoming()) &&
-        !('rtVerifiedAt' in incoming()) &&
-        !('rwVerifiedAt' in incoming()) &&
-        !('bypassedAt' in incoming()) && (
-          // Front Office submits on behalf of citizen -> requires Supervisor approval
-          (isFrontOffice() &&
-            incoming().status == 'MENUNGGU_SUPERVISOR' &&
-            'createdByRole' in incoming() && incoming().createdByRole == 'front_office') ||
-          // Citizen (or admin) submits -> starts with Ketua RT verification
-          (!isFrontOffice() && !isSupervisor() &&
+        isValidSubmissionCreate(incoming()) && (
+          // Citizen submits -> starts with Ketua RT verification
+          (incoming().createdByRole == 'warga' &&
             incoming().status == 'MENUNGGU_RT' &&
-            (!('createdByRole' in incoming()) || incoming().createdByRole == 'warga') &&
-            !('createdByName' in incoming()))
+            !('createdByName' in incoming()) &&
+            !isFrontOffice() && !isSupervisor() && !hasActiveRtRwRole()) ||
+          // Front Office submits on behalf of citizen -> requires Supervisor approval
+          (incoming().createdByRole == 'front_office' &&
+            incoming().status == 'MENUNGGU_SUPERVISOR' &&
+            isFrontOffice())
         );
-      // Action A: Ketua RT verifies or rejects submission strictly in their own RT/RW
       allow update: if isSignedIn() && isValidId(submissionId) &&
-        isActiveRt() &&
-        existing().status == 'MENUNGGU_RT' &&
-        existing().rw == staffRoleData().rw &&
-        existing().rt == staffRoleData().rt &&
-        incoming().userId == existing().userId &&
-        incoming().trackingCode == existing().trackingCode &&
-        incoming().serviceCode == existing().serviceCode &&
-        incoming().createdAt == existing().createdAt &&
-        isValidTimestamp(incoming().updatedAt) &&
-        incoming().statusHistory is list && incoming().statusHistory.size() >= 1 && incoming().statusHistory.size() <= 40 &&
-        isOptString(incoming(), 'rtVerifiedBy', 120) &&
-        isOptTimestamp(incoming(), 'rtVerifiedAt') &&
-        isOptString(incoming(), 'rtNote', 400) &&
-        isOptBool(incoming(), 'rtStatementAccepted') &&
-        isOptString(incoming(), 'adminNote', 500) && (
-          (incoming().status == 'MENUNGGU_RW' &&
-            incoming().rtVerified == true &&
-            incoming().rtStatementAccepted == true &&
-            incoming().diff(existing()).affectedKeys().hasOnly([
-              'status', 'rtVerified', 'rtVerifiedBy', 'rtVerifiedAt',
-              'rtNote', 'rtStatementAccepted', 'statusHistory', 'updatedAt'
-            ])) ||
-          (incoming().status == 'DITOLAK' &&
-            incoming().rtVerified == false &&
-            'rtNote' in incoming() && incoming().rtNote is string && incoming().rtNote.size() >= 3 &&
-            incoming().diff(existing()).affectedKeys().hasOnly([
-              'status', 'rtVerified', 'rtVerifiedBy', 'rtVerifiedAt',
-              'rtNote', 'adminNote', 'statusHistory', 'updatedAt'
-            ]))
-        );
-
-      // Action B: Ketua RW verifies or rejects RT-verified submission strictly in their own RW
-      allow update: if isSignedIn() && isValidId(submissionId) &&
-        isActiveRw() &&
-        existing().status == 'MENUNGGU_RW' &&
-        'rtVerified' in existing() && existing().rtVerified == true &&
-        existing().rw == staffRoleData().rw &&
-        incoming().userId == existing().userId &&
-        incoming().trackingCode == existing().trackingCode &&
-        incoming().serviceCode == existing().serviceCode &&
-        incoming().createdAt == existing().createdAt &&
-        isValidTimestamp(incoming().updatedAt) &&
-        incoming().statusHistory is list && incoming().statusHistory.size() >= 1 && incoming().statusHistory.size() <= 40 &&
-        isOptString(incoming(), 'rwVerifiedBy', 120) &&
-        isOptTimestamp(incoming(), 'rwVerifiedAt') &&
-        isOptString(incoming(), 'rwNote', 400) &&
-        isOptBool(incoming(), 'rwStatementAccepted') &&
-        isOptString(incoming(), 'adminNote', 500) && (
-          (incoming().status == 'MENUNGGU' &&
-            incoming().rwVerified == true &&
-            incoming().rwStatementAccepted == true &&
-            incoming().diff(existing()).affectedKeys().hasOnly([
-              'status', 'rwVerified', 'rwVerifiedBy', 'rwVerifiedAt',
-              'rwNote', 'rwStatementAccepted', 'statusHistory', 'updatedAt'
-            ])) ||
-          (incoming().status == 'DITOLAK' &&
-            incoming().rwVerified == false &&
-            'rwNote' in incoming() && incoming().rwNote is string && incoming().rwNote.size() >= 3 &&
-            incoming().diff(existing()).affectedKeys().hasOnly([
-              'status', 'rwVerified', 'rwVerifiedBy', 'rwVerifiedAt',
-              'rwNote', 'adminNote', 'statusHistory', 'updatedAt'
-            ]))
-        );
-
-      // Action C: Admin bypasses pending RT/RW verification when RT/RW has an issue
-      allow update: if isSignedIn() && isValidId(submissionId) &&
-        isAdmin() &&
-        existing().status in ['MENUNGGU_RT', 'MENUNGGU_RW'] &&
-        incoming().status == 'MENUNGGU' &&
-        incoming().rtVerified == true &&
-        incoming().rwVerified == true &&
-        incoming().bypassedByAdmin == true &&
-        'bypassReason' in incoming() && incoming().bypassReason is string &&
-        incoming().bypassReason.size() >= 3 && incoming().bypassReason.size() <= 400 &&
-        isOptString(incoming(), 'bypassedBy', 120) &&
-        isOptTimestamp(incoming(), 'bypassedAt') &&
-        isOptString(incoming(), 'rtVerifiedBy', 120) &&
-        isOptTimestamp(incoming(), 'rtVerifiedAt') &&
-        isOptString(incoming(), 'rtNote', 400) &&
-        isOptBool(incoming(), 'rtStatementAccepted') &&
-        isOptString(incoming(), 'rwVerifiedBy', 120) &&
-        isOptTimestamp(incoming(), 'rwVerifiedAt') &&
-        isOptString(incoming(), 'rwNote', 400) &&
-        isOptBool(incoming(), 'rwStatementAccepted') &&
-        incoming().statusHistory is list && incoming().statusHistory.size() >= 1 && incoming().statusHistory.size() <= 40 &&
-        isValidTimestamp(incoming().updatedAt) &&
-        incoming().diff(existing()).affectedKeys().hasOnly([
-          'status',
-          'rtVerified', 'rtVerifiedBy', 'rtVerifiedAt', 'rtNote', 'rtStatementAccepted',
-          'rwVerified', 'rwVerifiedBy', 'rwVerifiedAt', 'rwNote', 'rwStatementAccepted',
-          'bypassedByAdmin', 'bypassReason', 'bypassedBy', 'bypassedAt',
-          'statusHistory', 'updatedAt'
-        ]);
-
-      // Action D: Admin, Supervisor (FO-created), or Front Office (RT/RW-verified or own FO-created) logs PDF print / reprint count
-      allow update: if isSignedIn() && isValidId(submissionId) &&
-        existing().status in ['DISETUJUI', 'SELESAI'] &&
-        incoming().diff(existing()).affectedKeys().hasOnly([
-          'printCount', 'lastPrintedAt', 'updatedAt'
-        ]) &&
-        (isAdmin() || canFrontOfficeReadSubmission(existing()) || canSupervisorReadSubmission(existing())) &&
-        incoming().printCount is int &&
-        incoming().printCount == existing().printCount + 1 &&
-        isOptTimestamp(incoming(), 'lastPrintedAt') &&
-        isValidTimestamp(incoming().updatedAt);
-
-      // Action E: Admin, Supervisor, or Front Office updates status/notes/letter number/form data
-      // - Admin cannot advance past RT/RW without bypass.
-      // - Front Office acts only on RT+RW-verified citizen submissions (never on Front Office-created submissions).
-      // - Supervisor acts only on Front Office-created submissions (verify, process, approve, complete, reject).
-      allow update: if isSignedIn() && isValidId(submissionId) &&
-        incoming().diff(existing()).affectedKeys().hasOnly([
-          'status', 'adminNote', 'letterNumber', 'statusHistory',
-          'applicantName', 'applicantWhatsapp', 'nik', 'lingkungan',
-          'rw', 'rt', 'purpose', 'domicileSubtype', 'formData',
-          'updatedAt'
-        ]) &&
-        isValidStatus(incoming().status) &&
-        (
-          (isAdmin() &&
-            (!(existing().status in ['MENUNGGU_RT', 'MENUNGGU_RW']) ||
-              incoming().status in [existing().status, 'DITOLAK']) &&
-            (isFrontOfficeSubmission(existing()) || incoming().status != 'MENUNGGU_SUPERVISOR')) ||
-          (canFrontOfficeProcessSubmission(existing()) &&
-            existing().status in ['MENUNGGU', 'DIPROSES', 'DISETUJUI', 'SELESAI', 'DITOLAK'] &&
-            incoming().status in ['MENUNGGU', 'DIPROSES', 'DISETUJUI', 'SELESAI', 'DITOLAK']) ||
-          (canSupervisorReadSubmission(existing()) &&
-            existing().status in ['MENUNGGU_SUPERVISOR', 'DIPROSES', 'DISETUJUI', 'SELESAI', 'DITOLAK'] &&
-            incoming().status in ['MENUNGGU_SUPERVISOR', 'DIPROSES', 'DISETUJUI', 'SELESAI', 'DITOLAK'])
-        ) &&
-        incoming().applicantName is string && incoming().applicantName.size() >= 2 && incoming().applicantName.size() <= 120 &&
-        incoming().applicantWhatsapp is string && incoming().applicantWhatsapp.size() >= 6 && incoming().applicantWhatsapp.size() <= 30 &&
-        incoming().nik is string && incoming().nik.size() <= 20 &&
-        incoming().lingkungan is string && incoming().lingkungan.size() <= 40 &&
-        incoming().rw is string && incoming().rw.size() <= 10 &&
-        incoming().rt is string && incoming().rt.size() <= 10 &&
-        incoming().purpose is string && incoming().purpose.size() <= 300 &&
-        incoming().formData is map && incoming().formData.size() <= 50 &&
-        incoming().statusHistory is list && incoming().statusHistory.size() >= 1 && incoming().statusHistory.size() <= 40 &&
-        isOptString(incoming(), 'domicileSubtype', 30) &&
-        isOptString(incoming(), 'letterNumber', 80) &&
-        isOptString(incoming(), 'adminNote', 500) &&
-        isValidTimestamp(incoming().updatedAt);
+        canUpdateSubmission(request.resource.data, resource.data);
       allow delete: if isSignedIn() && isValidId(submissionId) && isAdmin();
 
       // 7a. Compressed Photo Attachments (subcollection)
       match /attachments/{slotId} {
-        allow get: if isSignedIn() && isValidId(submissionId) && isValidSlotId(slotId) && (
-          existing().userId == request.auth.uid ||
-          isAdmin() ||
-          (exists(/databases/$(database)/documents/submissions/$(submissionId)) &&
-            canStaffOrFrontOfficeReadSubmission(get(/databases/$(database)/documents/submissions/$(submissionId)).data))
-        );
-        allow list: if isSignedIn() && isValidId(submissionId) && (
-          resource.data.userId == request.auth.uid ||
-          isAdmin() ||
-          (exists(/databases/$(database)/documents/submissions/$(submissionId)) &&
-            canStaffOrFrontOfficeReadSubmission(get(/databases/$(database)/documents/submissions/$(submissionId)).data))
-        );
+        allow get: if isSignedIn() && isValidId(submissionId) && isValidSlotId(slotId) &&
+          canReadParentSubmission(submissionId);
+        allow list: if isSignedIn() && isValidId(submissionId) &&
+          canReadParentSubmission(submissionId);
         allow create: if isSignedIn() && isValidId(submissionId) && isValidSlotId(slotId) &&
           isValidAttachment(incoming()) &&
           incoming().slotId == slotId &&
           incoming().userId == request.auth.uid &&
-          get(/databases/$(database)/documents/submissions/$(submissionId)).data.userId == request.auth.uid;
+          isValidAttachmentParent(submissionId, slotId);
         allow update: if isSignedIn() && isValidId(submissionId) && isValidSlotId(slotId) &&
+          isAdmin() &&
           isValidAttachment(incoming()) &&
           incoming().userId == existing().userId &&
           incoming().slotId == existing().slotId &&
-          incoming().createdAt == existing().createdAt &&
-          isAdmin();
+          incoming().createdAt == existing().createdAt;
         allow delete: if isSignedIn() && isValidId(submissionId) && isValidSlotId(slotId) && isAdmin();
       }
     }
@@ -838,12 +911,12 @@ service cloud.firestore {
       allow get: if isSignedIn() && isValidId(citizenId) && isAdmin();
       allow list: if isSignedIn() && isAdmin();
       allow create: if isSignedIn() && isValidId(citizenId) &&
-        isValidCitizen(incoming()) &&
-        isAdmin();
+        isAdmin() &&
+        isValidCitizen(incoming());
       allow update: if isSignedIn() && isValidId(citizenId) &&
+        isAdmin() &&
         isValidCitizen(incoming()) &&
         incoming().createdAt == existing().createdAt &&
-        isAdmin() &&
         incoming().diff(existing()).affectedKeys().hasOnly([
           'nik', 'kkNumber', 'fullName', 'birthPlace', 'birthDate',
           'gender', 'religion', 'maritalStatus', 'occupation', 'phone',

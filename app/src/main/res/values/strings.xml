@@ -56,4 +56,17 @@
     <string name="exit_app_message">Apakah Anda yakin ingin keluar dari aplikasi LANTERA MEKARSARI?</string>
     <string name="exit_app_confirm">Ya, Keluar</string>
     <string name="exit_app_cancel">Batal</string>
+    <string name="load_more_items">Muat Lebih Banyak</string>
+    <string name="loading_more_items">Memuat data…</string>
+    <string name="auth_unified_subtitle">Masukkan username dan password Anda, atau langsung masuk dengan Akun Google.</string>
+    <string name="auth_username_label_unified">Username</string>
+    <string name="auth_username_hint_unified">Contoh: RW08-RT05 atau RW25</string>
+    <string name="auth_login_button">Masuk</string>
+    <string name="auth_or_divider">atau</string>
+    <string name="auth_unified_google_note">Warga, Admin, Supervisor, Front Office, dan Ketua RT/RW yang sudah aktif dapat langsung menekan Masuk dengan Akun Google. Aktivasi pertama Ketua RT/RW memakai username &amp; password lalu memverifikasi 1x Akun Google.</string>
+    <string name="auth_error_empty_credentials_unified">Username dan password wajib diisi.</string>
+    <string name="auth_forgot_title_unified">Lupa Sandi?</string>
+    <string name="auth_forgot_body_unified">Untuk keamanan, reset sandi dilakukan oleh Admin Kelurahan Mekarsari. Masukkan username Anda lalu kirim permintaan ke WhatsApp Admin.</string>
+    <string name="auth_show_password_desc">Tampilkan sandi</string>
+    <string name="auth_hide_password_desc">Sembunyikan sandi</string>
 </resources>
